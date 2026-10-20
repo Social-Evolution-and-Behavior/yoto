@@ -1,5 +1,81 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`yoto live` — real-time tracking.** Runs the same YOLO + AprilTag
+  detection as `detect` on a camera stream. Sources are
+  `motif://<host>/<serial>`, a webcam index, or an `rtsp://` /
+  GStreamer URL. Output is a standard raw pickle plus `_yolo` sidecar in
+  `<recording>/tracking/raw_data/`, derived from the Motif recording's
+  own path, so `clean` and `render` work on a live session unchanged.
+  The pickle's frame axis is session-relative (`yoto_frame_offset`
+  records the camera frame it was rebased from), so dropped frames are
+  explicit gaps rather than a compressed timeline. `--save-tracking
+  False` runs the session without writing anything. See
+  [the live guide](guides/live.md).
+- **A browser view for `yoto live`.** Served by default on
+  `127.0.0.1:8000`: discovers Motif cameras and local webcams, starts and
+  stops sessions, and shows the live overlay with adjustable scale and
+  quality plus a full-resolution PNG snapshot. Costs nothing when no tab
+  is watching — frames are only copied and encoded while the video is on.
+  Closing the tab leaves the session running. `--serve False` keeps the
+  purely headless behaviour. See [the live guide](guides/live.md).
+- `yoto live`'s status line and summary now report **captured** fps
+  alongside **processed** fps, so a network-capped stream is
+  distinguishable from a detection bottleneck.
+- **Live parameter tuning in the browser.** The enhancement stages and
+  YOLO thresholds apply on the next frame; the AprilTag decoder
+  parameters rebuild the decoder in the background (about 0.4 s on
+  `tag36ARTag`) without interrupting tracking. If the new combination is
+  one AprilTag rejects, the rebuild fails and the panel reports it, with
+  tracking left on the previous decoder. Weights and tag family are
+  read-only and need a restart. Parameters lock while a session is
+  saving, with an explicit unlock that records
+  `yoto_params_changed_midrun` and a change log in the output file.
+- **Recording start/stop from the browser.** Starting a recording
+  restarts tracking onto it so the pickle always matches its video. If
+  the camera is already recording — including from the Motif web
+  interface — Start Recording attaches to that recording instead of
+  starting a second one.
+
+### Fixed
+
+- **`yoto live` no longer OOMs on attach.** The persisted pickle's
+  frame axis is now rebased to start at 0 instead of the camera's
+  absolute (lifetime) frame count, so attaching to a camera already
+  deep into a recording no longer makes `clean` allocate a frame axis
+  sized to that count.
+- **A stuck flush (e.g. a full disk) no longer leaks memory.** The
+  flush retry timer now advances even when a flush fails, and buffered
+  rows are capped so a persistent failure degrades instead of growing
+  memory without bound.
+
+### Changed
+
+- **`yoto live`'s browser controls follow the camera, not the session.**
+  **Start** now opens the camera and runs detection without writing
+  anything, so parameters can be tuned before committing to a recording;
+  **Start Recording** takes the optional recording name passed to Motif
+  and a "save tracking data" checkbox, which moved off Start. With an
+  output folder and a recording, tracking now lands in
+  `<folder>/<recording name>/tracking/`, so a yoto running on another
+  machine keeps recordings apart instead of writing beside the video.
+
+- **`yoto live` no longer stops a recording automatically.** Previously a
+  recording it started was stopped on every exit path, including a
+  crash. The video is the irreplaceable artifact, so it is now stopped
+  only by the explicit Stop Recording control — not on Ctrl-C, a bounded
+  run finishing, a stall, or a failure. The exit message names any
+  recording left running.
+- **`yoto detect --help` lists its flags in a new order.** Pulling the
+  flags shared with `yoto live` into one place moved the five
+  video-file-only flags (`--use-nvdec`, `--parallel`, `--video-nb`,
+  `--batch-size`, `--save-quads`) to the end of the listing instead of
+  interleaved among the shared ones. No flag, type, default, help text,
+  or behaviour changed — only where it appears in `--help`.
+
 ## v1.2.0 — 2026-12-04
 
 A tag classifier that reads the tags AprilTag cannot, and a reworked clean

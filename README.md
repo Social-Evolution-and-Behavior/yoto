@@ -33,6 +33,7 @@ In a reference benchmark, 5 days of 10 fps 4512×4512 footage of 100 clonal raid
 - **Tag classifier**: `yoto detect --tag-classifier` adds a CNN that reads the tags AprilTag cannot (blurred, tilted, partly hidden); `clean` uses its confident reads to fill long gaps and to keep each tag off other ants. Train one on your own recordings with `yoto train train-classifier` — see [the training guide](docs/guides/training.md#training-the-tag-classifier)
 - **Configurable tag family**: `yoto detect --tag-family` swaps the AprilTag family (default `tag36ARTag`)
 - **Retraining workflow**: `yoto train` builds testsets, tunes AprilTag presets with Optuna, curates YOLO training sets and trains the tag classifier — see [the training guide](docs/guides/training.md)
+- **Live tracking**: `yoto live` runs the same detection on a camera stream in real time, writing a standard raw pickle next to the recording — see [the live guide](docs/guides/live.md)
 - **AprilTag presets**: swap detection parameters non-destructively via `--apriltag-preset` (built-in `ir` preset, plus support for any JSON file including Optuna `best_params*.json` dumps)
 - **Auto px→mm calibration**: `yoto clean --tag-size` measures the median AprilTag side length from decoded corners and stores a `mm_per_px` scale on the clean pickle
 - **Self-describing output**: every clean pickle carries a `df.attrs` block with the YOTO version, all knobs used, per-step counts, and the imaging scale — see [docs/guides/cleaning.md](docs/guides/cleaning.md#pickle-attributes)
@@ -114,6 +115,11 @@ yoto render /path/to/experiment.mp4
 yoto render /path/to/recordings/ --scale 0.5 --parallel 3
 yoto render /path/to/recordings/ --raw --no-trails                # raw, uninterpolated
 yoto render /path/to/experiment.mp4 --highlight-ids 42,87,103     # bold red labels for these IDs
+
+# Live tracking
+yoto live motif://os-motif05/40284280                          # attach to a running recording
+yoto live motif://os-motif05/40284280 --start-recording True   # start the recording too
+yoto live motif://os-motif05/40284280 --save-tracking False    # monitor without saving
 
 # Retraining: AprilTag presets and YOLO weights
 yoto train build-testset /path/to/recordings/                     # sample frames + ground truth

@@ -21,6 +21,7 @@ frame when multiple tags are detected, including duplicate tag IDs).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections import deque
@@ -64,6 +65,7 @@ from yoto.constants import (
     DEFAULT_MAX_DETECTIONS,
     DEFAULT_MAX_HAMMING,
     DEFAULT_MAX_TAG_OFFSET_RATIO,
+    MIN_CROP_DECIMATE_FACTOR,
     DEFAULT_PAD_RATIO,
     DEFAULT_QTP_DEGLITCH,
     DEFAULT_REFINE_EDGES,
@@ -148,6 +150,21 @@ def _build_apriltag_params_fast() -> dict[str, Any]:
         "cv2_alpha": FAST_CV2_ALPHA,
         "cv2_beta": FAST_CV2_BETA,
     }
+
+
+def fp16_predict_kwargs() -> dict[str, Any]:
+    """FP16 inference kwargs for the installed Ultralytics version.
+
+    ``half=True`` was renamed to ``quantize=16`` in Ultralytics 8.4.  The
+    old name still works but logs a deprecation warning on *every*
+    ``predict`` call, which floods a long ``yoto live`` session (one line
+    per frame).  ``pyproject`` allows ``ultralytics>=8.0``, where
+    ``quantize`` does not exist, so pick by capability rather than
+    hardcoding either name.  Call once and reuse — not per frame.
+    """
+    from ultralytics.cfg import DEFAULT_CFG_DICT
+
+    return {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
 
 
 def _create_detector(
@@ -245,6 +262,44 @@ def _compute_crop_layout(
         cursor += x2 - x1
 
     return bounds, offsets_xy, canvas_x_offsets, (strip_h, strip_w)
+
+
+def _resolve_min_crop_px(apriltag_params: dict[str, Any], min_crop_px: int = 0) -> int:
+    """Smallest crop side worth handing to the AprilTag decoder, in pixels.
+
+    Scales with ``decimate`` because that is what makes a crop degenerate:
+    the decoder shrinks the image by that factor before looking for
+    quads, and a few pixels of result crashes the C library outright.
+    *min_crop_px* may raise the floor — to drop anything smaller than a
+    real tag, say — but never lower it, because below it the process
+    dies rather than the frame failing.
+    """
+    decimate = float(apriltag_params.get("decimate", 1.0) or 1.0)
+    floor = math.ceil(MIN_CROP_DECIMATE_FACTOR * max(1.0, decimate))
+    return max(int(min_crop_px), floor)
+
+
+def _crop_keep_mask(
+    boxes_np: BBoxArray,
+    frame_h: int,
+    frame_w: int,
+    pad_ratio: float,
+    minimum: int,
+) -> np.ndarray[Any, np.dtype[np.bool_]]:
+    """Which boxes yield a crop big enough to decode, index-aligned to *boxes_np*.
+
+    Measured on the **clamped** crop rather than the raw box: bounds are
+    clipped to the frame, so a full-size box that straddles an edge can
+    still yield a one-pixel crop.  Filtering on box size alone would let
+    that through.
+    """
+    if len(boxes_np) == 0:
+        return np.zeros(0, dtype=bool)
+    bounds, _, _, _ = _compute_crop_layout(boxes_np, frame_h, frame_w, pad_ratio)
+    return np.array(
+        [(y2 - y1) >= minimum and (x2 - x1) >= minimum for (y1, y2, x1, x2) in bounds],
+        dtype=bool,
+    )
 
 
 def _crop_and_pack(
@@ -424,6 +479,14 @@ def _enhance_and_detect(
                 sharp,
                 factor=apriltag_params.get("contrast_factor", DEFAULT_CONTRAST_FACTOR),
             )
+
+    # Last line of defence, measured on the image actually being decoded
+    # rather than on the crop it came from — the enhancement chain above
+    # can resize.  Below this the AprilTag C library divides by zero or
+    # reads past its buffer and takes the process down with it, so a
+    # frame that would decode nothing anyway is skipped instead.
+    if min(enhanced.shape[:2]) < _resolve_min_crop_px(apriltag_params):
+        return [], []
 
     tags: list[dict[str, Any]] = detector.detect(enhanced)
 
@@ -705,6 +768,7 @@ def _process_frame_cpu(
     silence_ids: np.ndarray[Any, np.dtype[np.int64]] | None = None,
     save_yolo: bool = True,
     save_quads: bool = False,
+    min_crop_px: int = 0,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -728,12 +792,37 @@ def _process_frame_cpu(
         undecoded).  The undecoded subset of ``all_yolo_rows`` is the
         YOLO-fill source consumed by ``yoto clean``.
     """
+    # Drop boxes whose clamped crop is too small to decode before they
+    # reach the C library, which dies on a degenerate image rather than
+    # returning nothing.  The kept subset drives cropping and decoding;
+    # ``boxes_np`` stays whole, because the ``_yolo`` sidecar is a record
+    # of what YOLO emitted, not of what we chose to decode.
+    keep = _crop_keep_mask(
+        boxes_np,
+        frame_height,
+        frame_width,
+        pad_ratio,
+        _resolve_min_crop_px(apriltag_params, min_crop_px),
+    )
+    kept_boxes = boxes_np[keep] if len(boxes_np) else boxes_np
+
     crops, offsets_xy, composite_gray, canvas_x_offsets = _crop_and_pack(
-        frame, boxes_np, pad_ratio
+        frame, kept_boxes, pad_ratio
     )
 
     if composite_gray is None:
-        return [], [], []
+        # Nothing decodable this frame — but any boxes YOLO did emit
+        # still belong in the sidecar.
+        empty: dict[int, int] = {}
+        return (
+            [],
+            [],
+            (
+                _collect_all_yolo_boxes(boxes_np, confs_np, empty, frame_idx)
+                if save_yolo
+                else []
+            ),
+        )
 
     tags, raw_quads = _enhance_and_detect(
         composite_gray, apriltag_params, detector, save_quads=save_quads
@@ -744,7 +833,7 @@ def _process_frame_cpu(
         crop_shapes,
         canvas_x_offsets,
         offsets_xy,
-        boxes_np,
+        kept_boxes,
         frame_idx,
         max_offset_ratio=max_offset_ratio,
         max_tag_id=max_tag_id,
@@ -766,8 +855,16 @@ def _process_frame_cpu(
 
     all_yolo_rows: list[dict[str, Any]] = []
     if save_yolo:
+        # ``decoded_tag_ids`` is keyed by position in ``kept_boxes``,
+        # while the sidecar is written from every original box.  Without
+        # this remap, dropping one box would credit each decode to the
+        # wrong row from that point on.
+        original = np.flatnonzero(keep)
         all_yolo_rows = _collect_all_yolo_boxes(
-            boxes_np, confs_np, decoded_tag_ids, frame_idx
+            boxes_np,
+            confs_np,
+            {int(original[i]): tag_id for i, tag_id in decoded_tag_ids.items()},
+            frame_idx,
         )
 
     return detection_rows, quad_rows, all_yolo_rows
@@ -813,33 +910,97 @@ def _draw_image_overlay(
     image: ImageType,
     boxes_np: BBoxArray,
     detection_rows: list[dict[str, Any]],
+    *,
+    show_boxes: bool = True,
+    show_quads: bool = True,
+    show_ids: bool = True,
+    estimate_rows: list[dict[str, Any]] | None = None,
+    names: dict[int, str] | None = None,
 ) -> np.ndarray[Any, np.dtype[np.uint8]]:
-    """Draw YOLO boxes and AprilTag detections onto *image*, return BGR result."""
+    """Draw YOLO boxes and AprilTag detections onto *image*, return BGR result.
+
+    The three ``show_*`` flags select which layers to draw; they all
+    default to on, so callers that want the full overlay need not pass
+    them.  The live view lets the operator turn each layer off.
+
+    *estimate_rows* is the live track estimator's answer for this frame —
+    dicts of ``tag_id``, ``center_x``, ``center_y`` and ``source``.  Only
+    the inferred sources are drawn: a ``decoded`` position is already in
+    *detection_rows*, and drawing it twice would just thicken the marker.
+    Neither a filled nor a predicted position has corners, so neither
+    gets a quad.  The layer rides ``show_ids`` rather than adding another
+    toggle.
+
+    *names* relabels a tag on screen — ``{99: "Lucie"}`` draws "Lucie"
+    where "99" would go.  Display only: the caller's rows, the pickle and
+    every provenance field keep the numeric ID, and a tag with no entry
+    keeps its number.
+    """
+
+    def _label(tag_id: Any) -> str:
+        if names:
+            try:
+                return names.get(int(tag_id), str(tag_id))
+            except (TypeError, ValueError):
+                return str(tag_id)
+        return str(tag_id)
+
     out: np.ndarray[Any, np.dtype[np.uint8]] = (
         image.copy() if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
     )
 
-    for box in boxes_np:
-        x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
-        cv2.rectangle(out, (x1, y1), (x2, y2), (255, 100, 0), 2)
+    if show_boxes:
+        for box in boxes_np:
+            x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+            cv2.rectangle(out, (x1, y1), (x2, y2), (255, 100, 0), 2)
 
     for row in detection_rows:
         tag_id = row["tag_id"]
         cx = row.get(COL_CENTER_X)
         cy = row.get(COL_CENTER_Y)
-        if all(c in row for c in CORNER_COLS):
+        if show_quads and all(c in row for c in CORNER_COLS):
             pts = np.array([row[c] for c in CORNER_COLS]).astype(int).reshape(-1, 1, 2)
             cv2.polylines(out, [pts], isClosed=True, color=(0, 200, 255), thickness=2)
-        if cx is not None and cy is not None:
+        if show_ids and cx is not None and cy is not None:
             ix, iy = int(cx), int(cy)
             cv2.circle(out, (ix, iy), 6, (0, 255, 0), -1)
             cv2.putText(
                 out,
-                str(tag_id),
+                _label(tag_id),
                 (ix + 8, iy),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
                 (0, 255, 0),
+                2,
+                cv2.LINE_AA,
+            )
+
+    if show_ids:
+        for row in estimate_rows or []:
+            source = row.get("source")
+            if source not in ("yolo", "predicted"):
+                continue
+            cx = row.get(COL_CENTER_X)
+            cy = row.get(COL_CENTER_Y)
+            if cx is None or cy is None:
+                continue
+            ix, iy = int(cx), int(cy)
+            if source == "yolo":
+                # The colour already used for YOLO boxes, so a filled
+                # position reads as "this came from a box" with no legend.
+                colour = (255, 100, 0)
+                thickness = -1
+            else:
+                colour = (0, 160, 0)
+                thickness = 2
+            cv2.circle(out, (ix, iy), 6, colour, thickness)
+            cv2.putText(
+                out,
+                _label(row.get("tag_id")),
+                (ix + 8, iy),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                colour,
                 2,
                 cv2.LINE_AA,
             )
@@ -864,6 +1025,7 @@ def _process_frame_precomposited(
     save_quads: bool = False,
     clf: tuple[Any, Any, Any, Any, Any] | None = None,
     no_apriltag: bool = False,
+    keep: np.ndarray[Any, np.dtype[np.bool_]] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -873,6 +1035,11 @@ def _process_frame_precomposited(
 
     Same outputs as :func:`_process_frame_cpu`; skips :func:`_crop_and_pack`
     because the composite and layout metadata are precomputed upstream.
+
+    *keep* is the minimum-crop-size mask the compositor applied, aligned
+    to *boxes_np*.  The layout metadata describes only the kept boxes,
+    so reprojection uses that subset while the ``_yolo`` sidecar is still
+    written from every box YOLO emitted.
     """
     if no_apriltag:
         # TEMPORARY diagnostic path: no decoder, so no tag ids and no quads.
@@ -887,9 +1054,21 @@ def _process_frame_precomposited(
             else []
         )
         return detection_rows, quad_rows, all_yolo_rows
+    kept_boxes = boxes_np if keep is None else boxes_np[keep]
 
     if composite_gray is None:
-        return [], [], []
+        # Nothing decodable this frame — but any boxes YOLO did emit
+        # still belong in the sidecar.
+        empty: dict[int, int] = {}
+        return (
+            [],
+            [],
+            (
+                _collect_all_yolo_boxes(boxes_np, confs_np, empty, frame_idx, clf=clf)
+                if save_yolo
+                else []
+            ),
+        )
 
     tags, raw_quads = _enhance_and_detect(
         composite_gray, apriltag_params, detector, save_quads=save_quads
@@ -899,7 +1078,7 @@ def _process_frame_precomposited(
         crop_shapes,
         canvas_x_offsets,
         offsets_xy,
-        boxes_np,
+        kept_boxes,
         frame_idx,
         max_offset_ratio=max_offset_ratio,
         max_tag_id=max_tag_id,
@@ -921,8 +1100,15 @@ def _process_frame_precomposited(
 
     all_yolo_rows: list[dict[str, Any]] = []
     if save_yolo:
+        # Same remap as the CPU path: decode indices are positions in
+        # the kept subset, sidecar rows are positions in every box.
+        original = np.arange(len(boxes_np)) if keep is None else np.flatnonzero(keep)
         all_yolo_rows = _collect_all_yolo_boxes(
-            boxes_np, confs_np, decoded_tag_ids, frame_idx, clf=clf
+            boxes_np,
+            confs_np,
+            {int(original[i]): tag_id for i, tag_id in decoded_tag_ids.items()},
+            frame_idx,
+            clf=clf,
         )
 
     return detection_rows, quad_rows, all_yolo_rows
@@ -949,6 +1135,7 @@ class _NvdecResult:
         "offsets_xy",
         "canvas_x_offsets",
         "boxes",
+        "keep",
         "speed",
         "clf",
     )
@@ -963,6 +1150,7 @@ class _NvdecResult:
         conf: np.ndarray[Any, np.dtype[np.float32]],
         speed: dict[str, float],
         clf: tuple[Any, Any, Any, Any] | None = None,
+        keep: np.ndarray[Any, np.dtype[np.bool_]] | None = None,
     ) -> None:
         #: ``(tag_id, confidence, tag_prob, logits)`` for this frame's boxes,
         #: or None when no classifier was given.
@@ -972,6 +1160,9 @@ class _NvdecResult:
         self.offsets_xy = offsets_xy
         self.canvas_x_offsets = canvas_x_offsets
         self.boxes = type("_Boxes", (), {"xyxy": xyxy, "conf": conf})()
+        #: Minimum-crop-size mask, aligned to ``boxes.xyxy``.  The layout
+        #: fields above describe only the boxes this keeps.
+        self.keep = keep
         self.speed = speed
 
 
@@ -1318,6 +1509,8 @@ def _pynvdec_predict(
     debug: bool = False,
     classifier: dict[str, Any] | None = None,
     skip_composite: bool = False,
+    apriltag_params: dict[str, Any] | None = None,
+    min_crop_px: int = 0,
 ) -> Iterator[_NvdecResult]:
     """Drop-in generator replacement for ``model.predict(stream=True)``.
 
@@ -1432,6 +1625,8 @@ def _pynvdec_predict(
         per_frame_crop_shapes: list[list[tuple[int, int]]] = []
         per_frame_offsets_xy: list[list[tuple[int, int]]] = []
         per_frame_canvas_x: list[list[int]] = []
+        per_frame_keep: list[np.ndarray[Any, np.dtype[np.bool_]]] = []
+        minimum = _resolve_min_crop_px(apriltag_params or {}, min_crop_px)
 
         clf_crops: list[Any] = []
         clf_counts: list[int] = []
@@ -1453,6 +1648,13 @@ def _pynvdec_predict(
                     gather_boxes(t[:frame_h, :], cx, cy, bw, bh, classifier["crop_px"])
                 )
                 clf_counts.append(int(d.shape[0]))
+            # Drop boxes whose clamped crop is too small to decode before
+            # the strip is built: a degenerate crop crashes the AprilTag C
+            # library outright.  The mask travels with the result so the
+            # ``_yolo`` sidecar can still be written from every box.
+            keep = _crop_keep_mask(boxes_np, frame_h, frame_w, pad_ratio, minimum)
+            per_frame_keep.append(keep)
+            boxes_np = boxes_np[keep] if len(boxes_np) else boxes_np
             bounds, offsets_xy, canvas_x_offsets, composite_size = _compute_crop_layout(
                 boxes_np, frame_h, frame_w, pad_ratio
             )
@@ -1551,6 +1753,7 @@ def _pynvdec_predict(
                 boxes_conf_cpu_list[i],
                 speed,
                 per_frame_clf[i],
+                per_frame_keep[i],
             )
             yielded += 1
             if yielded >= total:
@@ -1654,6 +1857,7 @@ def run_detection_simple(
     silence_ids: list[int] | None = None,
     no_yolo: bool = False,
     no_enhance: bool = False,
+    min_crop_px: int = 0,
 ) -> pd.DataFrame:
     """Run the simple (portable) YOLO + AprilTag detection pipeline.
 
@@ -1736,6 +1940,8 @@ def run_detection_simple(
     disable_tqdm = bool(os.environ.get("YOTO_NO_PROGRESS"))
     status_update = make_status_updater(video_path, num_frames)
 
+    fp16 = fp16_predict_kwargs()
+
     if no_yolo:
         cap = cv2.VideoCapture(video_path)
         try:
@@ -1769,7 +1975,7 @@ def run_detection_simple(
             stream=True,
             batch=2,
             verbose=False,
-            half=True,
+            **fp16,
             task="detect",
         )
         for i, result in enumerate(
@@ -1801,6 +2007,7 @@ def run_detection_simple(
                 silence_ids=silence_arr,
                 save_yolo=save_yolo,
                 save_quads=save_quads,
+                min_crop_px=min_crop_px,
             )
             results_tag.extend(detection_rows)
             if save_quads:
@@ -1973,6 +2180,7 @@ def run_detection_images(
     detector = _create_detector(apriltag_params, family=tag_family)
 
     seg_model = None
+    fp16 = fp16_predict_kwargs()
     if not no_yolo:
         try:
             seg_model = YOLO(yolo_weights, task="detect")
@@ -2003,7 +2211,7 @@ def run_detection_images(
                     source=img_bgr,
                     conf=conf_threshold,
                     verbose=False,
-                    half=True,
+                    **fp16,
                     task="detect",
                 )
             )
@@ -2154,6 +2362,7 @@ def run_detection_fast(
     tag_classifier_tta: bool | None = None,
     allowed_ids: list[int] | None = None,
     no_apriltag: bool = False,
+    min_crop_px: int = 0,
 ) -> pd.DataFrame:
     """Run the fast (NVDEC) YOLO + AprilTag detection pipeline.
 
@@ -2308,6 +2517,8 @@ def run_detection_fast(
         debug=debug,
         classifier=classifier,
         skip_composite=no_apriltag,
+        apriltag_params=apriltag_params,
+        min_crop_px=min_crop_px,
     )
     results_tag: list[dict[tuple[Any, str], Any]] = []
     quads_all: list[dict[str, Any]] = []
@@ -2400,6 +2611,7 @@ def run_detection_fast(
             save_quads,
             clf_frame,
             no_apriltag,
+            result.keep,
         )
         pending.append(fut)
 

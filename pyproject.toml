@@ -122,6 +122,8 @@ module = [
     # hundreds of new errors under a non-strict config for no real safety win.
     "pandas.*",
     "tqdm.*",
+    # motifapi is not on PyPI and lacks type stubs; imported lazily in MotifSource.open()
+    "motifapi.*",
 ]
 ignore_missing_imports = true
 

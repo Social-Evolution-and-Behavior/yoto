@@ -144,6 +144,21 @@ MIN_DETECTION_FRAC: float = 0.005
 #: largest shipped codebook, tag36ARTag, has 1001 codes.
 PLACEHOLDER_TAG_ID_BASE: int = 10_000
 
+#: Smallest crop side, as a multiple of ``decimate``, that may be handed
+#: to the AprilTag decoder.  The decoder divides the image by ``decimate``
+#: before looking for quads, and a decimated image only a few pixels
+#: across makes its C code divide by zero or read past the end of its
+#: buffer — which kills the whole process, not just the frame.
+#:
+#: Measured against the shipped detector, the smallest side that survives
+#: is 3 px at ``decimate`` 1.0, 6 at 1.5, 5 at 2.0, 7 at 3.0, 9 at 4.0,
+#: 13 at 6.0 and 17 at 8.0 — not monotonic, so this is a bound rather
+#: than a fit.  Four times ``decimate`` clears every measured value and
+#: is exact at the shipped default of 1.5.  A crop this small holds
+#: under four pixels of tag after decimation and could never decode a
+#: 36-bit payload anyway, so nothing real is lost by dropping it.
+MIN_CROP_DECIMATE_FACTOR: float = 4.0
+
 #: Maximum gap length (frames) that linear interpolation will bridge.
 DEFAULT_INTERPOLATION_LIMIT: int = 5
 

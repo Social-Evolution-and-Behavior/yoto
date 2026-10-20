@@ -16,7 +16,7 @@ import glob
 import logging
 import os
 import sys
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import pandas as pd
 
@@ -59,6 +59,11 @@ from yoto.constants import (
     VIDEO_EXTENSIONS,
 )
 from yoto.io import find_pickle, is_pickle, strip_pickle_ext
+
+if TYPE_CHECKING:  # heavy/optional modules stay out of CLI startup
+    from yoto.live.detector import DetectorHolder
+    from yoto.live.params import LiveParams
+    from yoto.live.track import TrackConfig
 
 
 def _tracking_layout(recording_dir: str) -> dict[str, str]:
@@ -432,23 +437,14 @@ def _configure_logging(debug: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
-    """Register the ``detect`` sub-command."""
-    p = subparsers.add_parser(
-        "detect",
-        help="Run YOLO + AprilTag detection on a video",
-    )
-    p.add_argument(
-        "video",
-        help="Path to a video file, a directory of videos, "
-        "or a directory of recording sub-folders",
-    )
-    p.add_argument(
-        "output_dir",
-        nargs="?",
-        default=None,
-        help="Output directory (default: same as video)",
-    )
+def _add_detection_args(p: argparse.ArgumentParser) -> None:
+    """Register the detection knobs shared by ``detect`` and ``live``.
+
+    Only genuinely shared flags belong here.  Video-file-only flags
+    (``--use-nvdec``, ``--parallel``, ``--video-nb``, ``--batch-size``,
+    ``--save-quads``) stay on ``detect``, which is the only command that
+    can honour them.
+    """
     p.add_argument(
         "--yoloweights",
         default=DEFAULT_WEIGHTS,
@@ -458,35 +454,6 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
         "--dataname",
         default="_apriltagDetect14",
         help="Suffix for output data file",
-    )
-    p.add_argument(
-        "--use-nvdec",
-        type=_str_to_bool,
-        default=True,
-        metavar="BOOL",
-        help="Use the NVDEC + GPU-resident preprocessing pipeline for "
-        "maximum throughput (default: True; requires PyNvVideoCodec and "
-        "an NVIDIA GPU with NVDEC support).  Set to False to fall back "
-        "to the portable Ultralytics streaming pipeline, which works on "
-        "any CUDA-capable machine but is ~30 percent slower.",
-    )
-    p.add_argument(
-        "--parallel",
-        type=int,
-        default=None,
-        metavar="N",
-        help="Process N videos concurrently in separate worker processes "
-        "(no default — must be set explicitly)",
-    )
-    p.add_argument(
-        "--video-nb",
-        type=str,
-        default=None,
-        metavar="SPEC",
-        help="Process only the video(s) at these 0-based indices in the "
-        "resolved list. Accepts a single index, a comma list, and/or "
-        "inclusive ranges: e.g. '3', '0,2,5', '0-9', '0-4,10,20-25' "
-        "(useful for re-running failed videos).",
     )
     p.add_argument(
         "--apriltag-preset",
@@ -556,6 +523,18 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
         "risk neighbouring tags landing in the same crop.",
     )
     p.add_argument(
+        "--min-crop-px",
+        type=int,
+        default=0,
+        metavar="PX",
+        help="Discard YOLO boxes whose cropped region is smaller than "
+        "this on either side (default: 0, derive it). A crop only a few "
+        "pixels across cannot hold a readable tag, and hands the AprilTag "
+        "decoder an image it crashes on, so a floor of 4 x --decimate is "
+        "always applied; this only raises it. Set it to roughly your tag "
+        "size in pixels to ignore spurious detections as well.",
+    )
+    p.add_argument(
         "--max-tag-offset-ratio",
         type=float,
         default=DEFAULT_MAX_TAG_OFFSET_RATIO,
@@ -587,18 +566,6 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
         help=f"YOLO NMS IoU threshold (default: {DEFAULT_IOU_THRESHOLD}). "
         "Lower = more aggressive duplicate suppression.",
     )
-    from yoto.constants import DEFAULT_BATCH_SIZE
-
-    p.add_argument(
-        "--batch-size",
-        type=int,
-        default=DEFAULT_BATCH_SIZE,
-        metavar="N",
-        help=f"Frames per GPU batch for the fast pipeline "
-        f"(default: {DEFAULT_BATCH_SIZE}). Larger batches amortise NVDEC "
-        "fetch, NMS dispatch and Python overhead but cost more VRAM. "
-        "Ignored when --use-nvdec False.",
-    )
     p.add_argument(
         "--save-yolo",
         type=_str_to_bool,
@@ -607,14 +574,6 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Write the _yolo.pkl sidecar (default: True). Set False to skip "
         "the GPU→CPU confidence transfer and reduce disk I/O — safe when "
         "you will not use `yoto clean --yolo-fill True`.",
-    )
-    p.add_argument(
-        "--save-quads",
-        type=_str_to_bool,
-        default=False,
-        metavar="BOOL",
-        help="Write the _quads.pkl sidecar with raw AprilTag quads "
-        "(default: False). Only needed for `yoto render --quads`.",
     )
     p.add_argument(
         "--no-yolo",
@@ -676,7 +635,983 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Enable debug profiling output",
     )
+
+
+def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
+    """Register the ``detect`` sub-command."""
+    p = subparsers.add_parser(
+        "detect",
+        help="Run YOLO + AprilTag detection on a video",
+    )
+    p.add_argument(
+        "video",
+        help="Path to a video file, a directory of videos, "
+        "or a directory of recording sub-folders",
+    )
+    p.add_argument(
+        "output_dir",
+        nargs="?",
+        default=None,
+        help="Output directory (default: same as video)",
+    )
+    _add_detection_args(p)
+    p.add_argument(
+        "--use-nvdec",
+        type=_str_to_bool,
+        default=True,
+        metavar="BOOL",
+        help="Use the NVDEC + GPU-resident preprocessing pipeline for "
+        "maximum throughput (default: True; requires PyNvVideoCodec and "
+        "an NVIDIA GPU with NVDEC support).  Set to False to fall back "
+        "to the portable Ultralytics streaming pipeline, which works on "
+        "any CUDA-capable machine but is ~30 percent slower.",
+    )
+    p.add_argument(
+        "--parallel",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Process N videos concurrently in separate worker processes "
+        "(no default — must be set explicitly)",
+    )
+    p.add_argument(
+        "--video-nb",
+        type=str,
+        default=None,
+        metavar="SPEC",
+        help="Process only the video(s) at these 0-based indices in the "
+        "resolved list. Accepts a single index, a comma list, and/or "
+        "inclusive ranges: e.g. '3', '0,2,5', '0-9', '0-4,10,20-25' "
+        "(useful for re-running failed videos).",
+    )
+    from yoto.constants import DEFAULT_BATCH_SIZE
+
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        metavar="N",
+        help=f"Frames per GPU batch for the fast pipeline "
+        f"(default: {DEFAULT_BATCH_SIZE}). Larger batches amortise NVDEC "
+        "fetch, NMS dispatch and Python overhead but cost more VRAM. "
+        "Ignored when --use-nvdec False.",
+    )
+    p.add_argument(
+        "--save-quads",
+        type=_str_to_bool,
+        default=False,
+        metavar="BOOL",
+        help="Write the _quads.pkl sidecar with raw AprilTag quads "
+        "(default: False). Only needed for `yoto render --quads`.",
+    )
     p.set_defaults(func=_run_detect)
+
+
+def _add_track_args(
+    p: argparse.ArgumentParser, *, defaults: "TrackConfig | None"
+) -> None:
+    """Register the track estimator's seven ``--track-*`` knobs.
+
+    Shared verbatim between ``live`` (which runs the estimator) and
+    ``replay`` (which scores it offline against a recording), so the two
+    commands cannot drift apart flag-by-flag.
+
+    *defaults* is ``None`` for ``replay``: an unset flag there is left as
+    ``None`` so ``run_replay`` can resolve it against the recording's own
+    provenance before falling back to :data:`TRACK_DEFAULTS`.  For
+    ``live`` it is :data:`TRACK_DEFAULTS` itself — a live session has no
+    recording to fall back to, so the flag's own argparse default is the
+    only source.
+    """
+    from yoto.live.track import TRACK_DEFAULTS
+
+    d = defaults or TRACK_DEFAULTS
+    resolved = defaults is None
+    note = (
+        " Falls back to the value the recording was captured with, then "
+        "to this default, when omitted."
+        if resolved
+        else ""
+    )
+
+    def _default(value: Any) -> Any:
+        return None if resolved else value
+
+    p.add_argument(
+        "--track-horizon-s",
+        type=float,
+        default=_default(d.horizon_s),
+        metavar="SEC",
+        help=f"How long a tag may be extrapolated before it counts as "
+        f"absent (default: {TRACK_DEFAULTS.horizon_s}).{note}",
+    )
+    p.add_argument(
+        "--track-window",
+        type=int,
+        default=_default(d.window),
+        metavar="N",
+        help=f"Decodes the velocity is fitted over "
+        f"(default: {TRACK_DEFAULTS.window}).{note}",
+    )
+    p.add_argument(
+        "--track-max-speed",
+        type=float,
+        default=_default(d.max_speed),
+        metavar="PX",
+        help=f"Maximum predicted speed in px/s "
+        f"(default: {TRACK_DEFAULTS.max_speed}).{note}",
+    )
+    p.add_argument(
+        "--track-fill",
+        type=_str_to_bool,
+        default=_default(d.fill),
+        metavar="BOOL",
+        help="Fill gaps from undecoded YOLO boxes before extrapolating "
+        f"(default: {TRACK_DEFAULTS.fill}).{note}",
+    )
+    p.add_argument(
+        "--track-fill-multiplier",
+        type=float,
+        default=_default(d.fill_multiplier),
+        metavar="N",
+        help=f"Fill radius as a multiple of the median tag side "
+        f"(default: {TRACK_DEFAULTS.fill_multiplier}).{note}",
+    )
+    p.add_argument(
+        "--track-fill-max-chain",
+        type=int,
+        default=_default(d.fill_max_chain),
+        metavar="N",
+        help=f"Consecutive fills before the tag counts as absent "
+        f"(default: {TRACK_DEFAULTS.fill_max_chain}).{note}",
+    )
+    p.add_argument(
+        "--track-fill-max-drift",
+        type=float,
+        default=_default(d.fill_max_drift),
+        metavar="N",
+        help="How far a fill chain may travel from the last decode, in "
+        f"tag sides (default: {TRACK_DEFAULTS.fill_max_drift}).{note}",
+    )
+    p.add_argument(
+        "--no-interpolation",
+        type=_str_to_bool,
+        default=_default(d.no_interpolation),
+        metavar="BOOL",
+        help="Report only positions decoded on the frame itself — no "
+        "filling from YOLO boxes and no extrapolation (default: "
+        f"{TRACK_DEFAULTS.no_interpolation}). One switch for the whole "
+        f"estimate, rather than --track-fill False plus "
+        f"--track-horizon-s 0.{note}",
+    )
+
+
+def _add_live_parser(subparsers: argparse._SubParsersAction) -> None:
+    """Register the ``live`` sub-command."""
+    p = subparsers.add_parser(
+        "live",
+        help="Run real-time YOLO + AprilTag tracking on a live camera",
+    )
+    p.add_argument(
+        "source",
+        nargs="?",
+        default=None,
+        help="Live source: 'motif://<host>/<camera-serial>', a recording "
+        "directory to replay as though it were the camera, a webcam index "
+        "like '0', or an rtsp:// URL / GStreamer pipeline. Omit it to open "
+        "the browser picker.",
+    )
+    p.add_argument(
+        "--output-dir",
+        default=None,
+        help="Where to write tracking data. Default: derived from the "
+        "Motif recording's path, so output lands next to the video in "
+        "<recording>/tracking/raw_data/. Required for non-Motif sources "
+        "and when no recording is active.",
+    )
+    p.add_argument(
+        "--save-tracking",
+        type=_str_to_bool,
+        default=True,
+        metavar="BOOL",
+        help="Write tracking data (default: True). False runs the session "
+        "without persisting anything — no pickle, no part files, and no "
+        "output directory needed. Use it to watch a live view or drive a "
+        "trigger without recording positions.",
+    )
+    p.add_argument(
+        "--api-key-file",
+        default=None,
+        metavar="PATH",
+        help="File of 'host key' lines for the Motif API. Default: "
+        "$MOTIF_API_KEY, then ./config.txt, then "
+        "~/.config/yoto/motif.txt.",
+    )
+    p.add_argument(
+        "--start-recording",
+        type=_str_to_bool,
+        default=False,
+        metavar="BOOL",
+        help="Start the camera recording when the session starts "
+        "(default: False, which attaches to whatever is already "
+        "recording). The recording is never stopped when the session "
+        "ends: use the Stop Recording control in the browser, or the "
+        "Motif interface.",
+    )
+    p.add_argument(
+        "--recording-codec",
+        default="highres-hq-fast",
+        metavar="NAME",
+        help="Codec for --start-recording True "
+        "(default: highres-hq-fast). Ignored otherwise.",
+    )
+    p.add_argument(
+        "--recording-duration",
+        default=None,
+        metavar="HH:MM:SS",
+        help="How long the recording started by --start-recording True "
+        "should run, as hh:mm:ss (or mm:ss). Motif enforces it, so it "
+        "holds even if yoto stops; yoto never stops a recording itself.",
+    )
+    p.add_argument(
+        "--recording-name",
+        default=None,
+        metavar="NAME",
+        help="Name Motif gives the recording started by "
+        "--start-recording True. Ignored when attaching to a recording "
+        "that is already running, which Motif has already named.",
+    )
+    # Undocumented on purpose: a demo mode, not an experiment setting.
+    p.add_argument(
+        "--sciencesaturday",
+        default=None,
+        metavar="PATH",
+        help=argparse.SUPPRESS,
+    )
+    p.add_argument(
+        "--replay-speed",
+        type=float,
+        default=1.0,
+        metavar="X",
+        help="Speed for a recording-directory source (default: 1.0, real "
+        "time). The recording's own capture timestamps drive the pace, so "
+        "1.0 reproduces the gaps the camera actually produced. 0 replays "
+        "as fast as the decoder manages.",
+    )
+    p.add_argument(
+        "--replay-loop",
+        type=_str_to_bool,
+        default=False,
+        metavar="BOOL",
+        help="Start a recording-directory source again at the end "
+        "(default: False, end the session). Useful for leaving the "
+        "browser view running while you work on it.",
+    )
+    p.add_argument(
+        "--bayer",
+        default="BayerBG2BGR",
+        metavar="CODE",
+        help="OpenCV Bayer conversion for the Motif raw stream, without "
+        "the COLOR_ prefix (default: BayerBG2BGR). Use 'none' when the "
+        "stream is already BGR or grayscale.",
+    )
+    p.add_argument(
+        "--flush-interval",
+        type=float,
+        default=30.0,
+        metavar="SEC",
+        help="Seconds between part-file flushes (default: 30). A killed "
+        "session loses at most this much data.",
+    )
+    p.add_argument(
+        "--status-every",
+        type=int,
+        default=30,
+        metavar="N",
+        help="Print a status line every N processed frames (default: 30)",
+    )
+    p.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Stop after N processed frames (default: run until stopped)",
+    )
+    p.add_argument(
+        "--max-duration",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help="Stop after SEC seconds (default: run until stopped)",
+    )
+    p.add_argument(
+        "--serve",
+        type=_str_to_bool,
+        default=True,
+        metavar="BOOL",
+        help="Serve the browser view (default: True). The server is idle "
+        "when no browser is attached; frames are only copied and encoded "
+        "while a tab is watching. False runs purely headless.",
+    )
+    p.add_argument("--host", default="127.0.0.1", help="View server bind address")
+    p.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        metavar="N",
+        help="View server port (default: 8010, or the next free port above "
+        "it). 8000 is deliberately avoided — 'mkdocs serve' uses it. An "
+        "explicit value is never second-guessed: if it is taken, this "
+        "fails rather than moving.",
+    )
+    p.add_argument(
+        "--open",
+        type=_str_to_bool,
+        default=True,
+        metavar="BOOL",
+        help="Open the view in a browser on start (default: True)",
+    )
+    p.add_argument(
+        "--view-scale",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Downscale the streamed view by 1/N (default: 4). Changeable "
+        "in the UI; does not affect detection, which always uses the "
+        "full-resolution frame.",
+    )
+    p.add_argument(
+        "--view-quality",
+        type=int,
+        default=85,
+        metavar="N",
+        help="JPEG quality for the streamed view, 1-100 (default: 85)",
+    )
+    p.add_argument(
+        "--probe-webcams",
+        type=_str_to_bool,
+        default=True,
+        metavar="BOOL",
+        help="Probe local webcam indices when discovering cameras "
+        "(default: True). Probing opens each device briefly.",
+    )
+    _add_detection_args(p)
+    from yoto.live.track import TRACK_DEFAULTS
+
+    _add_track_args(p, defaults=TRACK_DEFAULTS)
+    p.set_defaults(func=_run_live)
+
+
+def _add_replay_parser(subparsers: argparse._SubParsersAction) -> None:
+    """Register the ``replay`` sub-command."""
+    p = subparsers.add_parser(
+        "replay",
+        help="Score the live position estimate against a recorded session",
+    )
+    p.add_argument(
+        "pickle",
+        help="A raw live pickle. Its _yolo and _frames companions are "
+        "found beside it.",
+    )
+    p.add_argument(
+        "--mm-per-px",
+        type=float,
+        default=None,
+        metavar="MM",
+        help="Report error in millimetres as well as pixels.",
+    )
+    p.add_argument(
+        "--csv",
+        default=None,
+        metavar="PATH",
+        help="Also write one row per scored prediction to this CSV.",
+    )
+    _add_track_args(p, defaults=None)
+    p.set_defaults(func=_run_replay)
+
+
+def _run_replay(args: argparse.Namespace) -> None:
+    from yoto.live.replay import run_replay
+
+    run_replay(args)
+
+
+def _build_live_source(args: argparse.Namespace, api_key: str | None = None) -> Any:
+    """Build the live frame source, resolving a Motif key when needed.
+
+    ``api_key`` lets a caller that already resolved the key (``_run_live``)
+    pass it through instead of hitting the key file a second time; it is
+    resolved fresh here when omitted, so this stays usable standalone.
+    """
+    from yoto.live.motif import resolve_api_key
+    from yoto.live.sources import MOTIF_SCHEME, parse_source
+
+    if api_key is None and args.source.startswith(MOTIF_SCHEME):
+        host = args.source[len(MOTIF_SCHEME) :].split("/")[0]
+        api_key = resolve_api_key(host, args.api_key_file)
+    return parse_source(
+        args.source,
+        api_key=api_key,
+        bayer=args.bayer,
+        replay_speed=getattr(args, "replay_speed", 1.0),
+        replay_loop=getattr(args, "replay_loop", False),
+    )
+
+
+def _build_live_source_for(
+    args: argparse.Namespace, source: str, api_key: str | None = None
+) -> Any:
+    """Build a live frame source for *source*, resolving a Motif key.
+
+    ``source`` generalizes ``_build_live_source`` beyond ``args.source`` so
+    a session spec (``yoto.live.manager.SessionSpec``) can name a source
+    distinct from the one the process started with.  Always delegates to
+    ``_build_live_source``, rebinding ``args.source`` when it differs, so
+    there is exactly one implementation and the ``_build_live_source``
+    monkeypatch seam covers this generalized branch too.
+    """
+    from yoto.live.sources import MOTIF_SCHEME
+
+    if source.startswith(MOTIF_SCHEME):
+        host = source[len(MOTIF_SCHEME) :].split("/")[0]
+        if not host:
+            from yoto.exceptions import LiveSessionError
+
+            raise LiveSessionError(
+                f"Malformed source {source!r}; expected "
+                "'motif://<host>/<camera-serial>'"
+            )
+    if source != args.source:
+        args = argparse.Namespace(**{**vars(args), "source": source})
+    return _build_live_source(args, api_key=api_key)
+
+
+def _live_attrs(
+    args: argparse.Namespace,
+    serial: str | None,
+    recording_filename: str | None,
+    params: LiveParams,
+) -> dict[str, Any]:
+    """The provenance block stamped onto a live pickle.
+
+    The editable knobs are read from *params*, never from the launch
+    ``args``: an edit made in the browser with no session running is
+    applied to the next session, so the args no longer describe what the
+    session will run.  Stamping them from the args wrote a provenance
+    block that confidently disagreed with the data, with no mid-run flag
+    to warn anyone — ``changed_midrun`` marks edits *during* a run, which
+    an idle edit is not.
+
+    Only the values a live session cannot change — the tag family, the
+    YOLO weights and the preset the run started from — come from the
+    args.
+    """
+    from datetime import datetime, timezone
+
+    snap = params.snapshot()
+    silence = snap.silence_ids
+    track = params.track_config()
+    return {
+        "yoto_camera_serial": serial,
+        "yoto_recording_filename": recording_filename,
+        "yoto_preset": args.apriltag_preset,
+        "yoto_tag_family": args.tag_family,
+        "yoto_no_enhance": bool(snap.apriltag_params.get("no_enhance", False)),
+        "yoto_pad_ratio": snap.pad_ratio,
+        "yoto_max_tag_id": snap.max_tag_id,
+        "yoto_silence_ids": [] if silence is None else [int(v) for v in silence],
+        "yoto_yolo_weights": args.yoloweights,
+        # With the _frames table, these are what let a prediction the
+        # loop acted on be recomputed offline from the recording — which
+        # is why there is no per-frame prediction log.
+        "yoto_track_horizon_s": track.horizon_s,
+        "yoto_track_window": track.window,
+        "yoto_track_max_speed": track.max_speed,
+        "yoto_track_fill": track.fill,
+        "yoto_track_fill_multiplier": track.fill_multiplier,
+        "yoto_track_fill_max_chain": track.fill_max_chain,
+        "yoto_track_fill_max_drift": track.fill_max_drift,
+        "yoto_track_no_interpolation": track.no_interpolation,
+        "yoto_live_started_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _build_recording_watchdog(
+    api: Any,
+    serial: str | None,
+    recording_filename: str | None,
+) -> Any:
+    """Stop the session when the recording it is tracking finishes.
+
+    Armed whenever the session has a recording to watch, whichever path
+    started that recording: Stop Recording is the only control that ends
+    a recording, and it must end the tracking on it too, or the session
+    keeps appending frames with no video behind them into a pickle named
+    after a recording that is over.  Only when no recording was observed
+    at all is there nothing to notice the end of.  Polled on a fixed
+    frame interval rather than per frame, so it costs one Motif call per
+    few dozen frames.
+    """
+    if api is None or serial is None or recording_filename is None:
+        return None
+
+    from yoto.live.motif import active_recording_filename
+
+    def _recording_finished() -> bool:
+        try:
+            current = active_recording_filename(api, serial)
+            if current is None:
+                print("Recording finished — ending the live session.")
+                return True
+            if current != recording_filename:
+                print(
+                    "Recording rolled over to a new file — ending the live "
+                    "session so tracking does not land in the wrong pickle."
+                )
+                return True
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "Could not check recording state", exc_info=True
+            )
+        return False
+
+    return _recording_finished
+
+
+def _build_live_params(args: argparse.Namespace) -> LiveParams:
+    """Build the process-lifetime parameter object from the CLI args.
+
+    Mirrors what ``_build_live_detect_fn`` used to bake into its closure:
+    the simple-pipeline defaults, the preset merge, ``--no-enhance``, and
+    the resolved tag-ID ceiling.
+    """
+    from yoto.constants import default_max_tag_id_for_family
+    from yoto.detection import _build_apriltag_params_simple
+    from yoto.live.params import PARAM_SPEC, LiveParams
+    from yoto.live.track import TrackConfig
+
+    apriltag_params = _build_apriltag_params_simple()
+    if args.apriltag_preset is not None:
+        from yoto.apriltag_presets import load_preset, merge_preset
+
+        apriltag_params = merge_preset(
+            apriltag_params, load_preset(args.apriltag_preset)
+        )
+    if args.no_enhance:
+        apriltag_params["no_enhance"] = True
+
+    # A few values (e.g. `kernel_size`) ship as an (h, w) tuple even though
+    # PARAM_SPEC declares them `int`-kind — `_enhance_and_detect` accepts
+    # either, but `describe()` would hand a tuple to a numeric browser
+    # control, which renders blank until the user touches it.
+    for name, value in list(apriltag_params.items()):
+        spec = PARAM_SPEC.get(name)
+        if spec is not None and spec.kind is int and isinstance(value, (tuple, list)):
+            apriltag_params[name] = value[0]
+
+    max_tag_id = args.max_tag_id
+    if max_tag_id is None:
+        max_tag_id = default_max_tag_id_for_family(args.tag_family)
+
+    track_config = TrackConfig(
+        horizon_s=args.track_horizon_s,
+        window=args.track_window,
+        max_speed=args.track_max_speed,
+        fill=args.track_fill,
+        fill_multiplier=args.track_fill_multiplier,
+        fill_max_chain=args.track_fill_max_chain,
+        fill_max_drift=args.track_fill_max_drift,
+        no_interpolation=bool(getattr(args, "no_interpolation", False)),
+    )
+
+    return LiveParams(
+        apriltag_params,
+        conf=args.conf,
+        iou=args.iou,
+        pad_ratio=args.pad_ratio,
+        max_offset_ratio=(
+            float("inf") if not args.tag_offset_filter else args.max_tag_offset_ratio
+        ),
+        max_tag_id=max_tag_id,
+        silence_ids=_parse_id_list(getattr(args, "silence_ids", None), "--silence-ids"),
+        tag_family=args.tag_family,
+        yolo_weights=args.yoloweights,
+        no_yolo=bool(getattr(args, "no_yolo", False)),
+        track=track_config,
+    )
+
+
+def _load_live_model(args: argparse.Namespace) -> Any:
+    """Load the YOLO model for a live session."""
+    from ultralytics import YOLO
+
+    from yoto.exceptions import ModelLoadError
+
+    try:
+        return YOLO(args.yoloweights, task="detect")
+    except Exception as exc:
+        raise ModelLoadError(args.yoloweights, str(exc)) from exc
+
+
+def _build_live_detect_fn(
+    args: argparse.Namespace, params: LiveParams, holder: DetectorHolder
+) -> Any:
+    """Build the per-frame detect function for a live session.
+
+    Reads a :class:`~yoto.live.params.ParamSnapshot` once per frame and
+    takes the detector from *holder*, so a parameter change lands on the
+    next frame without rebuilding anything the session owns.
+    """
+    from yoto.detection import (
+        _process_frame_cpu,
+        _process_frame_full,
+        fp16_predict_kwargs,
+    )
+    from yoto.live.sinks import FrameResult
+
+    # Both paths are built every session, because ``no_yolo`` is a live
+    # knob now: the operator flips it from the browser to answer "is YOLO
+    # missing the tags, or is the decoder failing on them?" without
+    # ending a run.  The model is the expensive half, so it is loaded
+    # eagerly only when the session starts in YOLO mode; otherwise the
+    # request that switches YOLO on pays for it (see ``_yolo_model``).
+    model_box: list[Any] = [None if args.no_yolo else _load_live_model(args)]
+
+    def _yolo_model() -> Any:
+        """The YOLO model, loaded on first use.
+
+        Called from the control thread when the operator unticks the box
+        on a session that started with ``--no-yolo``, so a multi-second
+        weights load lands on their click rather than stalling the
+        detection thread mid-experiment.
+        """
+        if model_box[0] is None:
+            model_box[0] = _load_live_model(args)
+        return model_box[0]
+
+    params.on_enable_yolo = _yolo_model
+
+    def detect_full(frame: Any) -> Any:
+        snap = params.snapshot()
+        rows = _process_frame_full(
+            frame.frame_number,
+            frame.image,
+            snap.apriltag_params,
+            holder.current(),
+            snap.max_tag_id,
+        )
+        return FrameResult(frame.frame_number, frame.timestamp, rows, [])
+
+    # Resolved once: passing the deprecated `half=True` logs a warning on
+    # every predict call, which is one line per frame over a multi-day run.
+    fp16 = fp16_predict_kwargs()
+
+    def detect_yolo(frame: Any, snap: Any) -> Any:
+        model = model_box[0]
+        if model is None:
+            # Weights are not loaded and this is the detection thread, so
+            # loading here would stall the run.  Decode the whole frame
+            # instead; the control path loads them when the operator asks
+            # for YOLO.
+            return detect_full(frame)
+        result = model.predict(
+            source=frame.image,
+            conf=snap.conf,
+            iou=snap.iou,
+            stream=False,
+            verbose=False,
+            **fp16,
+            task="detect",
+        )[0]
+        boxes_np = result.boxes.xyxy.cpu().numpy()
+        confs_np = result.boxes.conf.cpu().numpy() if args.save_yolo else None
+        height, width = frame.image.shape[0], frame.image.shape[1]
+        detection_rows, _quads, yolo_rows = _process_frame_cpu(
+            frame.frame_number,
+            frame.image,
+            boxes_np,
+            width,
+            height,
+            snap.pad_ratio,
+            snap.apriltag_params,
+            holder.current(),
+            confs_np=confs_np,
+            max_offset_ratio=snap.max_offset_ratio,
+            max_tag_id=snap.max_tag_id,
+            silence_ids=snap.silence_ids,
+            save_yolo=args.save_yolo,
+            save_quads=False,
+            min_crop_px=args.min_crop_px,
+        )
+        return FrameResult(
+            frame.frame_number, frame.timestamp, detection_rows, yolo_rows
+        )
+
+    def detect(frame: Any) -> Any:
+        """Dispatch per frame, so the toggle lands on the next one."""
+        snap = params.snapshot()
+        if snap.no_yolo:
+            return detect_full(frame)
+        return detect_yolo(frame, snap)
+
+    return detect
+
+
+def _run_live(args: argparse.Namespace) -> None:
+    """Execute the live sub-command."""
+    import signal
+    import threading
+
+    from yoto.exceptions import YotoError
+    from yoto.live.manager import SessionManager, SessionSpec, run_session
+
+    _configure_logging(args.debug)
+    args.dataname = _normalize_dataname(args.dataname)
+
+    # Demo mode: show names instead of tag numbers, and show only what
+    # was actually read this frame.  YOLO off because a full-frame decode
+    # needs no crops and one less moving part is worth more than the
+    # throughput here; the position estimate off because a demo should
+    # not draw a marker for an ant it is guessing about.  Both stay
+    # flippable from the browser, so this is a starting point, not a cage.
+    science_names: dict[int, str] | None = None
+    if getattr(args, "sciencesaturday", None):
+        from yoto.live.names import load_names
+
+        try:
+            science_names = load_names(args.sciencesaturday)
+        except YotoError as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
+        args.no_yolo = True
+        args.no_interpolation = True
+        print(f"Science Saturday: {len(science_names)} name(s) loaded")
+
+    # Resolved once, here, so a mistyped duration fails before a camera
+    # is opened rather than when the recording is asked for.
+    args.recording_seconds = None
+    if getattr(args, "recording_duration", None):
+        from yoto.live.duration import parse_hms
+
+        try:
+            args.recording_seconds = parse_hms(args.recording_duration)
+        except ValueError as exc:
+            print(f"Error: --recording-duration {exc}")
+            sys.exit(1)
+
+    if not args.serve and not args.source:
+        print(
+            "Error: no source given and --serve False, so there is nothing "
+            "to do. Pass a source, or leave --serve True to pick one in "
+            "the browser."
+        )
+        sys.exit(1)
+
+    stop = threading.Event()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        print(f"\nStopping (signal {signum})…")
+        stop.set()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    def _announce(path: str | None) -> None:
+        if path:
+            print(f"Tracking data → {path}")
+        else:
+            print("Monitor only (--save-tracking False): nothing will be written")
+
+    def _format_summary(
+        processed: int,
+        elapsed: float,
+        mean_fps: float,
+        capture_fps: float,
+        dropped: int,
+        failed: int,
+        read_errors: int,
+        tag_count: int,
+        stalled: bool,
+        sink_errors: int,
+    ) -> str:
+        return (
+            f"Processed {processed} frame(s) in {elapsed:.0f}s "
+            f"({mean_fps:.1f} fps processed, {capture_fps:.1f} fps captured) "
+            f"| dropped {dropped} | failed {failed} "
+            f"| read errors {read_errors} "
+            f"| {tag_count} unique tag ID(s) "
+            f"| stalled {stalled} | sink errors {sink_errors}"
+        )
+
+    def _summary(stats: Any) -> None:
+        mean_fps = stats.processed / stats.elapsed if stats.elapsed else 0.0
+        captured = stats.processed + stats.dropped
+        capture_fps = captured / stats.elapsed if stats.elapsed else 0.0
+        print(
+            _format_summary(
+                stats.processed,
+                stats.elapsed,
+                mean_fps,
+                capture_fps,
+                stats.dropped,
+                stats.failed,
+                stats.read_errors,
+                len(stats.tag_ids),
+                stats.stalled,
+                stats.sink_errors,
+            )
+        )
+
+    def _notice(still_recording: str | None) -> None:
+        # Nothing but the explicit Stop control (or the Motif interface)
+        # ever stops a recording this process started, so every exit path
+        # that leaves one running must say so — a clean finish, a bounded
+        # run completing, Ctrl-C, or a crash — or it goes unnoticed.
+        if still_recording:
+            print(
+                f"NOTE: recording {still_recording} is still running. "
+                "yoto does not stop recordings automatically — use the "
+                "Stop control in the live view, or the Motif interface."
+            )
+
+    if not args.serve:
+        spec = SessionSpec(
+            source=args.source,
+            save_tracking=args.save_tracking,
+            output_dir=args.output_dir,
+        )
+        params = _build_live_params(args)
+        recording: dict[str, str | None] = {}
+
+        def _capture_motif(
+            api: Any,
+            serial: str,
+            filename: str | None,
+            started: bool,
+            source: str,
+        ) -> None:
+            if started:
+                recording["filename"] = filename
+
+        try:
+            try:
+                stats = run_session(
+                    args,
+                    spec,
+                    stop_event=stop,
+                    on_output=_announce,
+                    params=params,
+                    on_motif=_capture_motif,
+                )
+            except YotoError as exc:
+                print(f"Error: {exc}")
+                sys.exit(1)
+        finally:
+            _notice(recording.get("filename"))
+        _summary(stats)
+        return
+
+    from yoto.live.server import (
+        DEFAULT_LIVE_PORT,
+        PORT_SEARCH,
+        build_app,
+        run_server,
+    )
+    from yoto.live.view import ViewSink
+
+    view = ViewSink(scale=args.view_scale, quality=args.view_quality)
+    view.names = science_names
+    params = _build_live_params(args)
+    manager = SessionManager(args, view=view, params=params)
+    # The browser shows the output path, but an operator watching the
+    # terminal must see it too — the served path used to swallow it.
+    manager.on_output = _announce
+    app = build_app(
+        manager,
+        view,
+        api_key_file=args.api_key_file,
+        probe_webcams=args.probe_webcams,
+    )
+    # An explicit --port is honoured exactly; without one, walk up from
+    # the default so a docs server (or a previous run) on the way does
+    # not stop the operator getting a view.
+    if args.port is not None:
+        candidates = [args.port]
+    else:
+        candidates = list(range(DEFAULT_LIVE_PORT, DEFAULT_LIVE_PORT + PORT_SEARCH))
+
+    try:
+        last_error: OSError | None = None
+        for candidate in candidates:
+            try:
+                run_server(app, args.host, candidate, args.open)
+                args.port = candidate
+                last_error = None
+                break
+            except OSError as exc:
+                last_error = exc
+        if last_error is not None:
+            where = (
+                f"{args.host}:{candidates[0]}"
+                if len(candidates) == 1
+                else f"{args.host}:{candidates[0]}-{candidates[-1]}"
+            )
+            print(
+                f"Error: cannot serve the live view on {where} — "
+                f"{last_error}\n"
+                "       Pass --port N for a different port, or --serve "
+                "False to run headless."
+            )
+            sys.exit(1)
+
+        if args.source:
+            try:
+                manager.start(
+                    SessionSpec(
+                        source=args.source,
+                        save_tracking=args.save_tracking,
+                        output_dir=args.output_dir,
+                    )
+                )
+            except YotoError as exc:
+                print(f"Error: {exc}")
+                sys.exit(1)
+        else:
+            print("No source given — pick a camera in the browser.")
+
+        # A bounded run must not keep holding the port once its session
+        # ends by itself; with the picker, or an unbounded CLI session,
+        # the server outliving the session is the point of the design.
+        bounded = args.max_frames is not None or args.max_duration is not None
+        if args.source and bounded:
+            manager.wait(stop, until_session_ends=True)
+        else:
+            manager.wait(stop)
+    finally:
+        _notice(manager.status().still_recording)
+
+    status = manager.status()
+    if status.running or status.processed:
+        print(
+            _format_summary(
+                status.processed,
+                status.elapsed,
+                status.processed_fps,
+                status.capture_fps,
+                status.dropped,
+                status.failed,
+                status.read_errors,
+                status.tag_count,
+                status.stalled,
+                status.sink_errors,
+            )
+        )
+    else:
+        print("No session ran.")
+
+    # Terminal, unlike the per-session close() the session loop calls:
+    # the process is exiting, so the view is retired for good.
+    view.shutdown()
 
 
 def _run_single_video(
@@ -703,6 +1638,7 @@ def _run_single_video(
     tag_classifier_tta: bool | None = None,
     allowed_ids: list[int] | None = None,
     no_apriltag: bool = False,
+    min_crop_px: int = 0,
 ) -> tuple[str, str | None]:
     """Run detection on one video. Returns ``(vpath, None)`` on success,
     or ``(vpath, traceback_text)`` on failure."""
@@ -780,6 +1716,7 @@ def _run_single_video(
                 tag_classifier_tta=tag_classifier_tta,
                 allowed_ids=allowed_ids,
                 no_apriltag=no_apriltag,
+                min_crop_px=min_crop_px,
             )
         else:
             from yoto.detection import run_detection_simple
@@ -800,6 +1737,7 @@ def _run_single_video(
                 max_tag_id=max_tag_id,
                 silence_ids=silence_ids,
                 no_enhance=no_enhance,
+                min_crop_px=min_crop_px,
             )
         return (vpath, None)
     except Exception:
@@ -1335,6 +2273,7 @@ def _run_detect(args: argparse.Namespace) -> None:
                 tag_classifier_tta=args.tag_classifier_tta,
                 allowed_ids=_parse_id_list(args.allowed_ids, "--allowed-ids") or None,
                 no_apriltag=args.no_apriltag,
+                min_crop_px=args.min_crop_px,
             )
             if result[1] is not None:
                 logging.getLogger(__name__).error(
@@ -4862,8 +5801,12 @@ def _run_train(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    """Parse arguments and dispatch to the appropriate sub-command."""
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level ``yoto`` parser with every sub-command.
+
+    Split out of :func:`main` so tests can inspect the parser without
+    executing a command.
+    """
     parser = argparse.ArgumentParser(
         prog="yoto",
         description=(
@@ -4879,10 +5822,17 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", help="Sub-commands")
 
     _add_detect_parser(subparsers)
+    _add_live_parser(subparsers)
+    _add_replay_parser(subparsers)
     _add_clean_parser(subparsers)
     _add_render_parser(subparsers)
     _add_train_parser(subparsers)
+    return parser
 
+
+def main() -> None:
+    """Parse arguments and dispatch to the appropriate sub-command."""
+    parser = build_parser()
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()

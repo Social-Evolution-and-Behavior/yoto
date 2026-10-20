@@ -50,3 +50,32 @@ class EncoderError(YotoError):
                 "Install ffmpeg with nvenc or libx264 support."
             )
         )
+
+
+class LiveSessionError(YotoError):
+    """Raised for fatal conditions in a ``yoto live`` session.
+
+    Covers a source that cannot be opened, an unresolvable Motif API
+    key, a recording that cannot be started, and a session that would
+    have nowhere to write its output.  Transient per-frame failures are
+    counted and logged instead of raised — a live session must survive
+    them.
+    """
+
+
+class ParamValidationError(LiveSessionError):
+    """Raised when a live parameter change is malformed or out of range.
+
+    Distinct from a bare :class:`LiveSessionError` because the live routes
+    already map that to HTTP 400 ("could not start a session"); a rejected
+    knob is a 422 and must not be conflated with it.
+    """
+
+
+class ParamsLockedError(LiveSessionError):
+    """Raised when a parameter change is attempted while the knobs are locked.
+
+    Parameters lock while a *saving* session runs, because changing one
+    mid-run makes the tracking data non-uniform while the pickle records a
+    single value per knob.  Mapped to HTTP 409.
+    """

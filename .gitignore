@@ -43,6 +43,8 @@ Thumbs.db
 .env
 *.key
 credentials.json
+# Default Motif API key file location (see src/yoto/live/motif.py)
+config.txt
 
 # Local scratch — experiment outputs, drafts, and working notes that happen
 # to live in the repo root.

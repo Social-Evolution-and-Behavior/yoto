@@ -606,3 +606,193 @@ def test_image_detect_records_apriltag_params(tmp_path: Any) -> None:
     assert params["max_hamming"] == 1
     # YOLO-only settings are absent when YOLO did not run.
     assert "yoto_conf_threshold" not in df.attrs
+
+
+class TestMinimumCropSize:
+    """A crop too small to decode must never reach the AprilTag library.
+
+    The C decoder divides the image by ``decimate`` before looking for
+    quads, and a decimated image only a few pixels across makes it divide
+    by zero or read past the end of its buffer.  That kills the whole
+    process, not just the frame — measured at 1x1 and 2x2 (SIGFPE) and
+    3x3 through 5x5 (SIGSEGV) at the shipped ``decimate`` of 1.5.
+    """
+
+    def test_a_crop_thinner_than_the_minimum_never_reaches_the_detector(
+        self, sample_gray_image: np.ndarray[Any, np.dtype[np.uint8]]
+    ) -> None:
+        # 2 px wide: YOLO firing on noise, which is what a webcam sees.
+        boxes = np.array([[100.0, 100.0, 102.0, 140.0]], dtype=np.float64)
+        params = _build_apriltag_params_simple()
+        mock_detector = MagicMock()
+
+        detection_rows, _quads, _yolo = _process_frame_cpu(
+            frame_idx=0,
+            frame=sample_gray_image,
+            boxes_np=boxes,
+            frame_width=sample_gray_image.shape[1],
+            frame_height=sample_gray_image.shape[0],
+            pad_ratio=0.0,
+            apriltag_params=params,
+            detector=mock_detector,
+        )
+
+        assert detection_rows == []
+        mock_detector.detect.assert_not_called()
+
+    def test_a_large_box_clamped_at_the_frame_edge_is_also_removed(
+        self, sample_gray_image: np.ndarray[Any, np.dtype[np.uint8]]
+    ) -> None:
+        # The box is 40 px wide, but all of it except one column lies off
+        # the right edge, so the *clamped* crop is 1 px.  Filtering on the
+        # raw box size would miss this and crash.
+        width = sample_gray_image.shape[1]
+        boxes = np.array(
+            [[float(width - 1), 20.0, float(width + 39), 60.0]], dtype=np.float64
+        )
+        params = _build_apriltag_params_simple()
+        mock_detector = MagicMock()
+
+        _rows, _quads, _yolo = _process_frame_cpu(
+            frame_idx=0,
+            frame=sample_gray_image,
+            boxes_np=boxes,
+            frame_width=width,
+            frame_height=sample_gray_image.shape[0],
+            pad_ratio=0.0,
+            apriltag_params=params,
+            detector=mock_detector,
+        )
+
+        mock_detector.detect.assert_not_called()
+
+    def test_a_removed_box_is_still_written_to_the_yolo_sidecar(
+        self, sample_gray_image: np.ndarray[Any, np.dtype[np.uint8]]
+    ) -> None:
+        # The sidecar stays a faithful record of what YOLO emitted.
+        boxes = np.array([[100.0, 100.0, 102.0, 140.0]], dtype=np.float64)
+        params = _build_apriltag_params_simple()
+        mock_detector = MagicMock()
+
+        _rows, _quads, yolo_rows = _process_frame_cpu(
+            frame_idx=7,
+            frame=sample_gray_image,
+            boxes_np=boxes,
+            frame_width=sample_gray_image.shape[1],
+            frame_height=sample_gray_image.shape[0],
+            pad_ratio=0.0,
+            apriltag_params=params,
+            detector=mock_detector,
+            confs_np=np.array([0.42], dtype=np.float32),
+            save_yolo=True,
+        )
+
+        assert len(yolo_rows) == 1
+        assert yolo_rows[0]["decoded"] is False
+        assert yolo_rows[0]["tag_id"] == -1
+        assert yolo_rows[0]["confidence"] == pytest.approx(0.42, rel=1e-3)
+
+    def test_removing_a_box_does_not_misattribute_a_later_tag(
+        self, sample_gray_image: np.ndarray[Any, np.dtype[np.uint8]]
+    ) -> None:
+        # Box 0 is degenerate and dropped; box 1 decodes.  The sidecar
+        # indexes boxes positionally, so the decode must be credited to
+        # box 1 — crediting box 0 is the index-desync bug this guards.
+        boxes = np.array(
+            [
+                [100.0, 100.0, 102.0, 140.0],  # dropped: 2 px wide
+                [10.0, 10.0, 60.0, 60.0],  # kept
+            ],
+            dtype=np.float64,
+        )
+        params = _build_apriltag_params_simple()
+        mock_detector = MagicMock()
+        mock_detector.detect.return_value = [
+            {"id": 5, "center": (25.0, 35.0), "lb-rb-rt-lt": np.zeros((4, 2))}
+        ]
+        mock_detector.raw_quads.return_value = []
+
+        _rows, _quads, yolo_rows = _process_frame_cpu(
+            frame_idx=0,
+            frame=sample_gray_image,
+            boxes_np=boxes,
+            frame_width=sample_gray_image.shape[1],
+            frame_height=sample_gray_image.shape[0],
+            pad_ratio=0.0,
+            apriltag_params=params,
+            detector=mock_detector,
+            confs_np=np.array([0.42, 0.91], dtype=np.float32),
+            save_yolo=True,
+        )
+
+        assert len(yolo_rows) == 2
+        # Confidences prove the rows are still in original box order.
+        assert yolo_rows[0]["confidence"] == pytest.approx(0.42, rel=1e-3)
+        assert yolo_rows[1]["confidence"] == pytest.approx(0.91, rel=1e-3)
+        assert yolo_rows[0]["decoded"] is False, "the dropped box decoded nothing"
+
+    def test_the_minimum_scales_with_decimate(
+        self, sample_gray_image: np.ndarray[Any, np.dtype[np.uint8]]
+    ) -> None:
+        # A 20 px crop is fine at decimate 1.0 but decimates to 2.5 px at
+        # decimate 8, which is inside the crash range.
+        boxes = np.array([[10.0, 10.0, 30.0, 30.0]], dtype=np.float64)
+
+        gentle = _build_apriltag_params_simple()
+        gentle["decimate"] = 1.0
+        detector_gentle = MagicMock()
+        detector_gentle.detect.return_value = []
+        detector_gentle.raw_quads.return_value = []
+        _process_frame_cpu(
+            frame_idx=0,
+            frame=sample_gray_image,
+            boxes_np=boxes,
+            frame_width=sample_gray_image.shape[1],
+            frame_height=sample_gray_image.shape[0],
+            pad_ratio=0.0,
+            apriltag_params=gentle,
+            detector=detector_gentle,
+        )
+        detector_gentle.detect.assert_called_once()
+
+        harsh = _build_apriltag_params_simple()
+        harsh["decimate"] = 8.0
+        detector_harsh = MagicMock()
+        _process_frame_cpu(
+            frame_idx=0,
+            frame=sample_gray_image,
+            boxes_np=boxes,
+            frame_width=sample_gray_image.shape[1],
+            frame_height=sample_gray_image.shape[0],
+            pad_ratio=0.0,
+            apriltag_params=harsh,
+            detector=detector_harsh,
+        )
+        detector_harsh.detect.assert_not_called()
+
+    def test_min_crop_px_raises_the_floor_but_cannot_lower_it(
+        self, sample_gray_image: np.ndarray[Any, np.dtype[np.uint8]]
+    ) -> None:
+        from yoto.detection import _resolve_min_crop_px
+
+        params = _build_apriltag_params_simple()
+        params["decimate"] = 2.0
+
+        derived = _resolve_min_crop_px(params, 0)
+        assert derived == 8, "4 x decimate"
+        assert _resolve_min_crop_px(params, 20) == 20, "an explicit value may raise it"
+        assert _resolve_min_crop_px(params, 1) == derived, "but never lower it"
+
+    def test_a_degenerate_composite_never_reaches_the_c_library(self) -> None:
+        # The backstop: whatever a caller does upstream, the image handed
+        # to detect() is never small enough to crash the process.
+        params = _build_apriltag_params_simple()
+        mock_detector = MagicMock()
+
+        tags, quads = _enhance_and_detect(
+            np.zeros((2, 2), dtype=np.uint8), params, mock_detector
+        )
+
+        assert tags == []
+        assert quads == []
+        mock_detector.detect.assert_not_called()

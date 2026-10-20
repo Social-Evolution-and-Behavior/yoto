@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>yoto live</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>yoto live</h1>
+    <span id="session-state" class="badge">idle</span>
+  </header>
+
+  <main>
+    <section class="panel">
+      <h2>Camera</h2>
+      <ul id="source-list"></ul>
+      <button id="rescan-btn">Rescan</button>
+
+      <div class="row">
+        <button id="start-btn">Start</button>
+        <button id="stop-btn">Stop</button>
+      </div>
+      <p class="muted">Start opens the camera and runs detection so you
+      can tune it. Nothing is written until you start a recording.</p>
+      <p id="error" class="error"></p>
+    </section>
+
+    <section class="panel">
+      <h2>View</h2>
+      <label><input type="checkbox" id="video-toggle" checked> Show video</label>
+      <label>Scale
+        <select id="scale-select">
+          <option value="1">1/1</option>
+          <option value="2">1/2</option>
+          <option value="4" selected>1/4</option>
+          <option value="8">1/8</option>
+        </select>
+      </label>
+      <label>Quality <input type="range" id="quality-range" min="10" max="100" value="85"></label>
+      <button id="snapshot-btn">Full-resolution snapshot</button>
+      <button id="fullscreen-btn">Fullscreen</button>
+      <div id="video-row">
+        <div id="video-wrap">
+          <img id="video" alt="live view">
+          <p id="video-idle" class="muted" hidden>No session running</p>
+        </div>
+        <fieldset id="overlay-toggles">
+          <legend>Overlay</legend>
+          <label><input type="checkbox" id="overlay-yolo" checked> YOLO boxes</label>
+          <label><input type="checkbox" id="overlay-quads" checked> Tag quads</label>
+          <label><input type="checkbox" id="overlay-ids" checked> Tag IDs</label>
+          <p class="muted">Display only — detection and the saved data
+          are unaffected.</p>
+        </fieldset>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Counters</h2>
+      <dl id="counters"></dl>
+      <p id="output-path" class="muted"></p>
+      <p id="still-recording" class="warn" hidden></p>
+    </section>
+
+    <section class="panel">
+      <h2>Parameters</h2>
+      <p id="params-lock-banner" class="warn" hidden>
+        Locked while a saving session runs — changing a parameter mid-run
+        makes the data non-uniform.
+        <button id="unlock-btn">Unlock anyway</button>
+      </p>
+      <p id="rebuild-error" class="warn" hidden></p>
+      <div class="row" id="preset-buttons"></div>
+      <div id="params-panel"></div>
+      <p id="rebuild-indicator" class="muted" hidden>rebuilding decoder…</p>
+    </section>
+
+    <section class="panel">
+      <h2>Recording</h2>
+      <label>Codec
+        <input type="text" id="codec-input" value="highres-hq-fast">
+      </label>
+      <label>Name
+        <input type="text" id="recording-name" placeholder="optional, e.g. df_2choice">
+      </label>
+      <label>Duration
+        <input type="text" id="recording-duration" placeholder="optional, hh:mm:ss">
+      </label>
+      <label>
+        <input type="checkbox" id="save-toggle" checked>
+        Save tracking data with this recording
+      </label>
+      <label>Tracking data folder
+        <input type="text" id="output-dir"
+               placeholder="optional — defaults to beside the recording">
+      </label>
+      <div class="row">
+        <button id="browse-btn" type="button">Choose folder…</button>
+      </div>
+      <div id="folder-picker" hidden>
+        <p id="folder-path" class="muted"></p>
+        <ul id="folder-list"></ul>
+        <p id="folder-warn" class="warn" hidden></p>
+        <div class="row">
+          <button id="folder-up" type="button">Up</button>
+          <button id="folder-use" type="button">Use this folder</button>
+          <button id="folder-cancel" type="button">Cancel</button>
+        </div>
+      </div>
+      <div class="row">
+        <button id="record-start-btn">Start recording</button>
+        <button id="record-stop-btn">Stop recording</button>
+      </div>
+      <p id="recording-warning" class="warn" hidden></p>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

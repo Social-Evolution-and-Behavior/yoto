@@ -17,6 +17,7 @@ from yoto.cleaning import clean_tracking_data, clean_video
 from yoto.cleaning_default import clean_tracking_data_default
 from yoto.video import render_overlay_video
 from yoto.io import load_corners, load_data
+from yoto.live import run_live_session
 
 __all__ = [
     "__version__",
@@ -28,4 +29,5 @@ __all__ = [
     "render_overlay_video",
     "load_data",
     "load_corners",
+    "run_live_session",
 ]
