@@ -93,6 +93,143 @@ the real render starts — NVENC device-capability failures manifest
 only after the first buffered frame, so a single-frame probe would let
 a broken encoder through.
 
+## Per-Tag Crop Videos
+
+`--crops` exports one small video per tag instead of a single overlay
+video, cropped to a window the size of the animal and centred on its
+tag. It is meant for feeding a frame-label behaviour classifier.
+
+```bash
+# One clip per ant per tracked stretch, no overlay drawn
+yoto render /path/to/recording --dataname apriltagDetect14 --crops
+
+# Only two ants, and keep clips down to 2 s at 10 fps
+yoto render /path/to/recording --crops --crop-tag-ids 42,105 --crop-min-frames 20
+```
+
+Output lands beside the other tracking products:
+
+```
+<recording>/tracking/crop_video/<dataname>/
+├── clips/
+│   ├── tag0042__000000__f000000-000899.mp4
+│   └── tag0042__000000__f001200-002399.mp4
+├── manifest.d/             # one CSV per source video, the index's parts
+└── manifest.csv
+```
+
+`clips/` holds nothing but videos, so it can be handed straight to a
+tool that expects a folder of videos and nothing else. `manifest.csv`
+sits outside it and records, per clip, the tag, the source video, and
+the first and last frame it covers — that is the only way back from a
+clip to a moment in the recording.
+
+### A clip stops at a gap
+
+A clip covers an unbroken run of frames where the tag has a position.
+At the first frame with none, the clip ends; the next run starts a new
+clip. So every exported frame shows the animal where the tracking says
+it was.
+
+This matters because frame-label models read a window of consecutive
+frames and match one label per decoded frame. Skipping the missing
+frames inside one file would keep the frame count right while splicing
+together two moments minutes apart; padding them with black frames
+would demand a behaviour label for an image with no animal in it.
+Cutting avoids both.
+
+Interpolated and YOLO-filled positions do **not** cut a clip — the
+animal is visibly there and the window is usable. Only genuinely absent
+data does. Since `clean` already bridges short gaps, clips usually run
+long. `manifest.csv` records how many frames of each clip came from
+something other than a decode, in `n_interpolated`.
+
+`--crop-min-frames` (default 64) drops runs too short to be worth
+annotating. Clips also do not span source videos, so an animal tracked
+across `000000.mp4` into `000001.mp4` gets one clip per file.
+
+### Re-running an export
+
+Exporting a video again replaces that video's output: its rows in
+`manifest.csv` and its clip files. Only that video's — a sibling chunk
+exported earlier is untouched, so a run interrupted halfway can simply
+be restarted.
+
+The index is assembled from one small CSV per source video under
+`manifest.d/`, which is also why two `--parallel` workers never
+contend: each owns its own file. `manifest.csv` is rebuilt from them,
+and that folder can be ignored unless you are debugging.
+
+### Bridging a gap the animal never left
+
+`--crop-bridge` keeps a clip running across a gap when the tag
+reappears **well inside** the window it was last seen in. If an ant
+vanishes for four seconds and comes back ten pixels from where it was,
+it almost certainly stayed in the crop the whole time: the missing
+positions are filled by a straight line between the two known ones and
+the clip runs on, rather than being cut into two shorter clips that an
+annotator has to label twice.
+
+Those bridged frames are still real video of the animal — it was there,
+just not detected — so the clip stays continuous in time and every frame
+still deserves a label. Only the centre is a guess, which is why the
+option is **off by default** and why `manifest.csv` counts the bridged
+frames of each clip in `n_bridged`.
+
+`--crop-bridge-fraction` (default 0.75) sets how far inside the window
+counts as "well inside": the tag must come back within the middle three
+quarters, leaving an eighth of the window as a border on each side. A
+tag that reappears out at the border may well have left the crop and
+wandered back, so that gap still cuts. Pass `1.0` to accept a return
+anywhere still inside the window.
+
+There is deliberately no limit on how long a bridged gap may be. `clean`
+has already interpolated every gap short enough to trust, so any gap
+left at this stage is a long one, and the only question worth asking is
+the spatial one: did the animal stay in frame?
+
+```bash
+yoto render /path/to/recording --dataname New_v0.11 --crops --crop-bridge
+```
+
+### Only the tracked videos are rendered
+
+Pointed at a recording directory, `render` skips videos with no pickle
+for the `--dataname` you asked for and says how many it skipped, so a
+partly-tracked recording renders what it can:
+
+```
+Skipping 283 video(s) with no '_New_v1.0.1' pickle
+Rendering 32 video(s) sequentially
+```
+
+### Window size
+
+The crop window is measured from the recording, not assumed. `yoto
+clean --tag-size 0.4` stores a `yoto_mm_per_px` scale on the clean
+pickle, and `--ant-size` (default 3 mm, a clonal raider ant) is
+converted straight to pixels through it. Without that scale, the window
+falls back to the measured median tag side scaled by `--ant-size` over
+`--tag-size` — a 0.4 mm tag measuring 18 px makes a 3 mm window 135 px.
+`--crop-size` overrides both with an explicit pixel value.
+
+The side is rounded up to an even number, which H.264 requires, and is
+the same for every clip in a run.
+
+Note what this does *not* do: it cannot add detail the camera never
+recorded. If a tag is 18 px across in the source, the ant is ~135 px,
+and a classifier that trains on 256 px squares will upscale them. A
+larger `--ant-size` gives more context around the animal, not more
+resolution on it.
+
+### Encoding
+
+Crops always encode with `libx264`, ignoring `--codec`. One encoder
+runs per tag alive at the same time, and NVENC allows only a handful of
+concurrent sessions on consumer cards, which would cap how many animals
+could be exported in one pass. At crop sizes this small x264 costs
+almost nothing and the source is decoded only once for all tags.
+
 ## Requirements
 
 ffmpeg must be installed with NVENC encoders and `-hwaccel cuda` for

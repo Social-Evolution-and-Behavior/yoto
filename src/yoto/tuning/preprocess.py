@@ -199,10 +199,17 @@ def preprocess_composite(
 
     # 7. Unsharp mask
     if params.get("use_unsharp", False):
-        ks = int(params.get("kernel_size", 5))
+        # A preset stores one number, the detect pipeline's own defaults a
+        # (width, height) pair, and compare-presets merges the two.
+        ks = params.get("kernel_size", 5)
+        kernel = (
+            (int(ks[0]), int(ks[1]))
+            if isinstance(ks, (tuple, list))
+            else (int(ks), int(ks))
+        )
         gray = _unsharp_mask(
             gray,
-            kernel_size=(ks, ks),
+            kernel_size=kernel,
             sigma=float(params.get("sigma", 1.0)),
             amount=float(params.get("amount", 1.5)),
         )

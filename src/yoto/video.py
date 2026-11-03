@@ -612,10 +612,14 @@ def render_overlay_video(
                 keep &= ass == ASS_TYPE_ORIGINAL
             if do_resize:
                 quads = quads * scale
-            quads_i = quads.astype(np.int32)
-            for i in np.flatnonzero(keep):
+            # Cast only the rows that will be drawn: a cleaned pickle holds
+            # corners on ORIGINAL rows alone, so most rows here are NaN and
+            # casting those to int is undefined (and warns, once per tag).
+            kept = np.flatnonzero(keep)
+            quads_i = quads[kept].astype(np.int32)
+            for n, i in enumerate(kept):
                 debug_quads_by_frame.setdefault(int(frames_arr[i]), []).append(
-                    quads_i[i]
+                    quads_i[n]
                 )
 
     thickness = np.array([1] * 5 + [1] * 5 + [2] * 10 + [3] * 30, dtype=np.int32)

@@ -185,6 +185,24 @@ DEFAULT_DATANAME: str = "_apriltagDetect14"
 #: median measured tag-side length (px) into a ``mm_per_px`` scale.
 DEFAULT_TAG_SIZE_MM: float = 0.4
 
+#: Body length of the tracked animal, in millimetres.  Sets the side of
+#: the per-tag crop window written by ``yoto render --crops``: a clonal
+#: raider ant is about 3 mm, against a 0.4 mm tag on its back.
+DEFAULT_ANT_SIZE_MM: float = 3.0
+
+#: Shortest per-tag crop clip worth exporting, in frames.  One full
+#: 64-frame temporal window for a frame-label behaviour model; a shorter
+#: clip cannot fill one and only adds annotation work.
+DEFAULT_MIN_SEGMENT_FRAMES: int = 64
+
+#: Fraction of the crop window counting as "well inside it" when
+#: ``render --crop-bridge`` decides whether a tag that vanished and
+#: reappeared ever left the window.  0.75 leaves an eighth of the window
+#: as a border on each side: a return inside the box is a return with
+#: margin, not one at the edge where the animal may well have gone out
+#: and come back.
+DEFAULT_CROP_BRIDGE_FRACTION: float = 0.75
+
 #: Target total number of tag corners to sample when measuring scale.
 #: Stratified across all tag IDs and evenly spread in time within each
 #: ID, so the median is robust to both ID-specific bias and temporal
@@ -197,7 +215,7 @@ DEFAULT_SCALE_SAMPLE_SIZE: int = 5000
 
 #: Tags with IDs above this value are discarded when decoding the
 #: default :data:`DEFAULT_TAG_FAMILY` (ARTag).
-MAX_VALID_TAG_ID: int = 237
+MAX_VALID_TAG_ID: int = 239
 
 #: Looser ceiling used for non-ARTag families (e.g. ``tag25h9``,
 #: ``tag36h11``), which have larger valid-ID ranges than ARTag.
@@ -246,6 +264,7 @@ TRACKING_SUBDIRS: dict[str, str] = {
     "raw_data": "raw_data",
     "clean_data": "clean_data",
     "video_output": "video_output",
+    "crop_video": "crop_video",
     "image_output": "image_output",
     "image_data": "data",
     "logs": "logs",

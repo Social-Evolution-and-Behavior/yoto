@@ -21,6 +21,9 @@ from typing import Any, Callable
 import pandas as pd
 
 from yoto.constants import (
+    DEFAULT_ANT_SIZE_MM,
+    DEFAULT_CROP_BRIDGE_FRACTION,
+    DEFAULT_MIN_SEGMENT_FRAMES,
     DEFAULT_WEIGHTS,
     IMAGE_EXTENSIONS,
     PICKLE_EXT,
@@ -324,6 +327,14 @@ def _resolve_pickle_paths(path: str, data_suffix: str = "") -> list[str]:
     return pkls
 
 
+def _crop_out_dir(video_path: str, data_suffix: str) -> str:
+    """Where ``render --crops`` writes one video's clips and index."""
+    return os.path.join(
+        _tracking_layout(_recording_dir_for_video(video_path))["crop_video"],
+        data_suffix.lstrip("_") or "default",
+    )
+
+
 def _find_pickle_for_video(
     video_path: str,
     data_suffix: str,
@@ -454,9 +465,11 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
     from yoto.constants import (
         DEFAULT_CONF_THRESHOLD,
         DEFAULT_IOU_THRESHOLD,
+        DEFAULT_MAX_TAG_ID_OTHER,
         DEFAULT_MAX_TAG_OFFSET_RATIO,
         DEFAULT_PAD_RATIO,
         DEFAULT_TAG_FAMILY,
+        MAX_VALID_TAG_ID,
     )
 
     p.add_argument(
@@ -474,8 +487,8 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="N",
         help=f"Maximum tag ID to keep; decodes with higher IDs are "
         f"discarded as out-of-family misdecodes. Default depends on "
-        f"--tag-family: 237 for {DEFAULT_TAG_FAMILY!r} (ARTag), 999 for "
-        "any other family.",
+        f"--tag-family: {MAX_VALID_TAG_ID} for {DEFAULT_TAG_FAMILY!r} "
+        f"(ARTag), {DEFAULT_MAX_TAG_ID_OTHER} for any other family.",
     )
     p.add_argument(
         "--silence-ids",
@@ -1905,6 +1918,71 @@ def _add_render_parser(subparsers: argparse._SubParsersAction) -> None:
         "only the color.",
     )
     p.add_argument(
+        "--crops",
+        action="store_true",
+        help="Instead of one overlay video, export one small video per tag, "
+        "cropped to the animal and centred on its tag. A clip covers a "
+        "contiguous run of tracked frames and stops at the first frame with "
+        "no position, so every exported frame holds a real observation. "
+        "Clips land in tracking/crop_video/<dataname>/clips/ with an index "
+        "in manifest.csv. No overlay is drawn.",
+    )
+    p.add_argument(
+        "--ant-size",
+        type=float,
+        default=DEFAULT_ANT_SIZE_MM,
+        metavar="MM",
+        help=f"Body length of the animal in mm, which sets the crop window "
+        f"(default: {DEFAULT_ANT_SIZE_MM}). Converted to pixels via the "
+        f"'yoto_mm_per_px' scale from 'clean --tag-size', or failing that "
+        f"the measured tag side scaled against --tag-size.",
+    )
+    p.add_argument(
+        "--crop-size",
+        type=int,
+        default=None,
+        metavar="PX",
+        help="Crop window side in pixels, overriding --ant-size. Rounded up "
+        "to an even number. Use when the pickle carries no measured scale.",
+    )
+    p.add_argument(
+        "--crop-min-frames",
+        type=int,
+        default=DEFAULT_MIN_SEGMENT_FRAMES,
+        metavar="N",
+        help=f"Drop exported clips shorter than this many frames "
+        f"(default: {DEFAULT_MIN_SEGMENT_FRAMES}, one full training window "
+        f"for a frame-label model).",
+    )
+    p.add_argument(
+        "--crop-bridge",
+        action="store_true",
+        help="Keep a clip running across a gap when the tag reappears "
+        "well inside the window it was last seen in: the animal "
+        "plausibly never left the crop, so the missing centres are "
+        "interpolated instead of cutting the clip in two. Off by "
+        "default, since the position during the gap is a guess.",
+    )
+    p.add_argument(
+        "--crop-bridge-fraction",
+        type=float,
+        default=DEFAULT_CROP_BRIDGE_FRACTION,
+        metavar="FRAC",
+        help=f"How far inside the window a tag must reappear for "
+        f"--crop-bridge to join the clip, as a fraction of the window "
+        f"(default: {DEFAULT_CROP_BRIDGE_FRACTION} — inside the middle "
+        f"three quarters, not at the border). 1.0 accepts a return "
+        f"anywhere still in the window.",
+    )
+    p.add_argument(
+        "--crop-tag-ids",
+        type=str,
+        default=None,
+        metavar="IDS",
+        help="Export crops for these tag IDs only, comma-separated "
+        "(default: every tag in the pickle).",
+    )
+    p.add_argument(
         "--parallel",
         type=int,
         default=None,
@@ -1939,6 +2017,12 @@ def _render_single_video(
     highlight_ids: set[int] | None = None,
     highlight_color: tuple[int, int, int] = (0, 0, 255),
     highlight_bold: bool = True,
+    crops: bool = False,
+    ant_size_mm: float = DEFAULT_ANT_SIZE_MM,
+    crop_size_px: int | None = None,
+    crop_min_frames: int = DEFAULT_MIN_SEGMENT_FRAMES,
+    crop_bridge_fraction: float = 0.0,
+    crop_tag_ids: set[int] | None = None,
 ) -> tuple[str, str | None]:
     """Render one video. Returns ``(vpath, None)`` on success, or
     ``(vpath, traceback_text)`` on failure."""
@@ -1998,6 +2082,27 @@ def _render_single_video(
                 f"filled={metrics['filled_count']}/{metrics['total_gaps']} gaps "
                 f"({metrics['filled_pct_of_gaps']:.2f}% recovered)"
             )
+
+        if crops:
+            from yoto.crops import export_tag_crop_videos
+
+            # One directory per dataname, so two cleanings of the same
+            # recording do not interleave their clips in one folder.
+            crop_out_dir = _crop_out_dir(vpath, data_suffix)
+            manifest = export_tag_crop_videos(
+                vpath,
+                cleaned,
+                id_list,
+                crop_out_dir,
+                ant_size_mm=ant_size_mm,
+                crop_size_px=crop_size_px,
+                min_segment_frames=crop_min_frames,
+                bridge_fraction=crop_bridge_fraction,
+                tag_ids=crop_tag_ids,
+            )
+            print(f"Crop clips: {os.path.join(crop_out_dir, 'clips')}")
+            print(f"Index:      {manifest}")
+            return (vpath, None)
 
         # Place the output under <recording>/tracking/video_output/.
         video_out_dir = _tracking_layout(_recording_dir_for_video(vpath))[
@@ -2100,6 +2205,10 @@ def _run_render(args: argparse.Namespace) -> None:
     highlight_ids_set: set[int] | None = (
         set(highlight_ids_list) if highlight_ids_list else None
     )
+    crop_tag_ids_list = _parse_id_list(args.crop_tag_ids)
+    crop_tag_ids_set: set[int] | None = (
+        set(crop_tag_ids_list) if crop_tag_ids_list else None
+    )
 
     video_paths = _resolve_video_paths(args.video_path)
     if not video_paths:
@@ -2125,6 +2234,36 @@ def _run_render(args: argparse.Namespace) -> None:
             "is looked up per-video via --dataname."
         )
         sys.exit(1)
+
+    if args.pkl is None:
+        # Render only what has tracking for this dataname, the way clean
+        # works from the raw pickles that exist.  A recording is often
+        # tracked in part -- a subset of its chunks detected, or a run
+        # still going -- and walking every video only to report a missing
+        # pickle per video buries the ones that did work.
+        tracked = [
+            v
+            for v in video_paths
+            if _find_pickle_for_video(v, args.dataname, raw_only=args.raw) is not None
+        ]
+        if not tracked:
+            where = (
+                "tracking/raw_data/"
+                if args.raw
+                else "tracking/clean_data/ or tracking/raw_data/"
+            )
+            print(
+                f"No video has a pickle with suffix {args.dataname!r} under "
+                f"{where} ({len(video_paths)} video(s) checked). Run 'yoto "
+                f"detect' and 'yoto clean' first, or check --dataname."
+            )
+            sys.exit(1)
+        if len(tracked) < len(video_paths):
+            print(
+                f"Skipping {len(video_paths) - len(tracked)} video(s) with no "
+                f"{args.dataname!r} pickle"
+            )
+        video_paths = tracked
 
     if args.parallel is not None and args.parallel < 1:
         print("Error: --parallel must be >= 1")
@@ -2169,6 +2308,24 @@ def _run_render(args: argparse.Namespace) -> None:
             )
         worker_tmpl.extend(["--highlight-color", args.highlight_color])
         worker_tmpl.extend(["--highlight-bold", str(args.highlight_bold)])
+        if args.crops:
+            worker_tmpl.append("--crops")
+            worker_tmpl.extend(["--ant-size", str(args.ant_size)])
+            worker_tmpl.extend(["--crop-min-frames", str(args.crop_min_frames)])
+            if args.crop_size is not None:
+                worker_tmpl.extend(["--crop-size", str(args.crop_size)])
+            if args.crop_bridge:
+                worker_tmpl.append("--crop-bridge")
+                worker_tmpl.extend(
+                    ["--crop-bridge-fraction", str(args.crop_bridge_fraction)]
+                )
+            if crop_tag_ids_set:
+                worker_tmpl.extend(
+                    [
+                        "--crop-tag-ids",
+                        ",".join(str(i) for i in sorted(crop_tag_ids_set)),
+                    ]
+                )
         input_root = (
             args.video_path
             if os.path.isdir(args.video_path)
@@ -2180,6 +2337,17 @@ def _run_render(args: argparse.Namespace) -> None:
             jobs=args.parallel,
             input_root=input_root,
         )
+        if args.crops:
+            # Each worker rebuilds the index after writing its own part,
+            # so two finishing at once can leave the last rebuild one
+            # part short.  One final pass here is authoritative.
+            from yoto.crops import rebuild_manifest
+
+            for out_dir in dict.fromkeys(
+                _crop_out_dir(v, args.dataname) for v in video_paths
+            ):
+                if os.path.isdir(out_dir):
+                    rebuild_manifest(out_dir)
     else:
         results = []
         for idx, vpath in enumerate(video_paths, start=1):
@@ -2201,6 +2369,14 @@ def _run_render(args: argparse.Namespace) -> None:
                 highlight_ids=highlight_ids_set,
                 highlight_color=highlight_color_bgr,
                 highlight_bold=args.highlight_bold,
+                crops=args.crops,
+                ant_size_mm=args.ant_size,
+                crop_size_px=args.crop_size,
+                crop_min_frames=args.crop_min_frames,
+                crop_bridge_fraction=(
+                    args.crop_bridge_fraction if args.crop_bridge else 0.0
+                ),
+                crop_tag_ids=crop_tag_ids_set,
             )
             if result[1] is not None:
                 logging.getLogger(__name__).error(
@@ -2406,6 +2582,25 @@ def _run_build_testset(args: argparse.Namespace) -> None:
             f"video count ({len(videos)})"
         )
 
+    # --video-nb selects a subset of the videos, and must be applied BEFORE
+    # the ground-truth lookup below: that lookup fails the whole command on
+    # the first video with no pickle, so filtering afterwards would refuse a
+    # selection whose own pickles are all present.  --pickles counts against
+    # the full resolved list (checked above), so slice it by the same indices
+    # to keep each video paired with its own pickle.
+    if args.video_nb is not None:
+        try:
+            indices = _parse_index_spec(args.video_nb, len(videos))
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}")
+        videos = [videos[i] for i in indices]
+        if pickles is not None:
+            pickles = [pickles[i] for i in indices]
+        print(
+            f"Selected {len(videos)} video(s) by --video-nb "
+            f"{args.video_nb!r}: indices {indices}"
+        )
+
     # gt_modes[i] is "clean" or "yolo" — how build_testset should read pickles[i].
     gt_modes: list[str] = []
     if pickles is not None:
@@ -2475,20 +2670,6 @@ def _run_build_testset(args: argparse.Namespace) -> None:
             "!!  optimize-preset will target raw decode YIELD, not accuracy.\n"
             + "!" * 64
             + "\n"
-        )
-
-    # --video-nb selects a subset of the (video, pickle) pairs.
-    if args.video_nb is not None:
-        try:
-            indices = _parse_index_spec(args.video_nb, len(videos))
-        except ValueError as exc:
-            raise SystemExit(f"Error: {exc}")
-        videos = [videos[i] for i in indices]
-        pickles = [pickles[i] for i in indices]
-        gt_modes = [gt_modes[i] for i in indices]
-        print(
-            f"Selected {len(videos)} video(s) by --video-nb "
-            f"{args.video_nb!r}: indices {indices}"
         )
 
     if args.parallel is not None and args.parallel < 1:

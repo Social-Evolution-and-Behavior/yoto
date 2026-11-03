@@ -1,5 +1,76 @@
 # Changelog
 
+## v1.1.0 — 2026-11-03
+
+### Added
+
+- **`yoto render --crops` — one video per tag.** Exports a small clip per
+  animal, cropped to a window the size of the animal and centred on its
+  tag, for feeding a frame-label behaviour classifier. The source video
+  is decoded once for all tags. A clip covers an unbroken run of tracked
+  frames and ends at the first frame with no position, so every exported
+  frame holds a real observation; `--crop-min-frames` (default 64) drops
+  runs too short to annotate. The window is sized from the recording —
+  `--ant-size` (default 3 mm) through the `yoto_mm_per_px` scale written
+  by `clean --tag-size`, or the measured tag side scaled against
+  `--tag-size` — with `--crop-size` as an explicit override. Clips land
+  in `<recording>/tracking/crop_video/<dataname>/clips/` beside a
+  `manifest.csv` mapping each one back to its tag, source video and
+  frame range. See [the video guide](guides/video.md#per-tag-crop-videos).
+- **`render --crops --crop-bridge`** keeps a clip running across a gap
+  when the tag reappears well inside the window it was last seen in —
+  the animal plausibly never left the crop, so the missing centres are
+  interpolated instead of cutting the clip in two. Off by default, since
+  the position during the gap is a guess; `--crop-bridge-fraction`
+  (default 0.75) sets how far inside the window a return must land, and
+  `manifest.csv` counts each clip's bridged frames in `n_bridged`.
+
+### Changed
+
+- **`yoto render` now renders the videos that have tracking, instead of
+  reporting a missing pickle for every video that does not.** A
+  recording is routinely tracked in part — a subset of its chunks
+  detected, or a run still in progress — so pointing `render` at the
+  recording directory used to print one error per untracked video and
+  bury the ones that worked. It now works from the pickles that exist,
+  the way `clean` does, printing a single line for what it skipped.
+  `--pkl` still names a pickle outright, and `--raw` requires a raw one.
+
+- **The default `--max-tag-id` for the ARTag family is now 239** (was
+  237), so IDs 238 and 239 are kept instead of discarded as
+  out-of-family misdecodes. Other families are unchanged at 999. Pass
+  `--max-tag-id` to override; the value a run used is recorded in the
+  pickle as `yoto_max_tag_id`.
+
+### Fixed
+
+- **`yoto train compare-presets --testset-dir` no longer crashes on its
+  own default column.** The detect pipeline stores the unsharp kernel as
+  a `(width, height)` pair while a preset JSON stores one number, and
+  `compare-presets` merges the two to show what `yoto detect` would
+  actually run -- so the evaluation raised `TypeError` on the
+  `default[...]` column before measuring any preset. The shared
+  preprocessing step now accepts either form, as the detect pipeline
+  already did.
+
+- **`render --debug` and `--quads` no longer print a `RuntimeWarning` per
+  tag.** A cleaned pickle carries corners only on `ORIGINAL` rows, and the
+  overlay cast every row to integer pixels before discarding the empty
+  ones -- so a render of a well-tracked video opened with two dozen
+  `invalid value encountered in cast` warnings that buried the decoder and
+  encoder lines. Only the corners actually drawn are cast now.
+
+- **`yoto detect --parallel` no longer crashes once its workers finish.**
+  The crop index rebuild that closes a parallel `render --crops` run had
+  been attached to `detect`, which has no `--crops` flag, so a parallel
+  detection raised `AttributeError` on exit — after every video had
+  already been written, losing only the summary.
+
+- **`yoto train build-testset --video-nb` no longer fails on videos you
+  did not select.** The ground-truth lookup ran before the selection was
+  applied, so a recording whose early videos had no pickle refused the
+  whole command while naming a video that was never asked for.
+
 ## v1.0.0 — 2026-08-15
 
 First stable release. It closes the two remaining TODOs from the 0.x line —

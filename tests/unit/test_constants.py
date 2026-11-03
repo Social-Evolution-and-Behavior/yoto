@@ -16,6 +16,10 @@ class TestConstants:
 
     def test_max_valid_tag_id_positive(self) -> None:
         assert C.MAX_VALID_TAG_ID > 0
+        # The ARTag ceiling and the looser one for the other families are
+        # what `detect --max-tag-id` falls back to per family.
+        assert C.default_max_tag_id_for_family(C.DEFAULT_TAG_FAMILY) == 239
+        assert C.default_max_tag_id_for_family("tag36h11") == 999
 
     def test_interpolation_limit_positive(self) -> None:
         assert C.DEFAULT_INTERPOLATION_LIMIT > 0

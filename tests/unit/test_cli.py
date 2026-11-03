@@ -17,6 +17,7 @@ from yoto.cli import (
     _recording_dir_for_video,
     _resolve_pickle_paths,
     _resolve_video_paths,
+    _run_build_testset,
     _tracking_layout,
     main,
 )
@@ -291,3 +292,257 @@ class TestFormatDuration:
     def test_hours(self) -> None:
         assert _format_duration(3600.0) == "1h 00m 00s"
         assert _format_duration(3665.0) == "1h 01m 05s"
+
+
+class TestBuildTestsetVideoNb:
+    """--video-nb must select videos before ground truth is looked up.
+
+    The lookup fails the whole command on the first video with no pickle, so
+    filtering afterwards refused a selection whose own pickles were present.
+    """
+
+    N_VIDEOS = 40
+    SELECTED = (38, 39)
+
+    def _make_recording(self, tmp_path, with_sidecars=SELECTED):
+        rec = tmp_path / "rec"
+        rec.mkdir()
+        for i in range(self.N_VIDEOS):
+            (rec / f"{i:06d}.mp4").touch()
+        raw = rec / TRACKING_DIR / "raw_data"
+        raw.mkdir(parents=True)
+        for i in with_sidecars:
+            (raw / f"{i:06d}_New_v0.11_yolo.pkl.zst").touch()
+        return rec
+
+    def _make_args(self, rec, out_dir, **overrides):
+        import argparse
+
+        defaults = {
+            "videos": [str(rec)],
+            "pickles": None,
+            "dataname": "New_v0.11",
+            "gt_source": "auto",
+            "video_nb": "38-39",
+            "parallel": None,
+            "out_dir": str(out_dir),
+            "yoloweights": "detect14.pt",
+            "sample_per_video": 5,
+            "top_n": 100,
+            "min_detection_frac": 0.0,
+            "pad_ratio": 0.34,
+            "conf_thresh": 0.25,
+            "batch_size": 8,
+            "sample_strategy": "top",
+            "force": False,
+        }
+        defaults.update(overrides)
+        return argparse.Namespace(**defaults)
+
+    def _run(self, args):
+        """Run the handler with build_testset stubbed; return its call args."""
+        calls: list[tuple[str, str, str]] = []
+
+        def _record(video, pickle, out_dir, weights, **kwargs):
+            calls.append((video, pickle, kwargs["gt_source"]))
+
+        with patch("yoto.tuning.build_testset", _record):
+            _run_build_testset(args)  # type: ignore[arg-type]
+        return calls
+
+    def test_selected_videos_build_when_others_lack_pickles(self, tmp_path) -> None:
+        # Only 38 and 39 have sidecars; 0-37 have none.  Before the fix this
+        # raised SystemExit naming 000000.mp4, a video the user never asked for.
+        rec = self._make_recording(tmp_path)
+        calls = self._run(self._make_args(rec, tmp_path / "out"))
+
+        assert [os.path.basename(c[0]) for c in calls] == [
+            "000038.mp4",
+            "000039.mp4",
+        ]
+        # Each selected video is paired with its own sidecar, in yolo mode.
+        assert [os.path.basename(c[1]) for c in calls] == [
+            "000038_New_v0.11_yolo.pkl.zst",
+            "000039_New_v0.11_yolo.pkl.zst",
+        ]
+        assert {c[2] for c in calls} == {"yolo"}
+
+    def test_still_fails_when_a_selected_video_lacks_a_pickle(self, tmp_path) -> None:
+        # The error must survive for videos that ARE selected — 39 has no
+        # sidecar here, so the command has nothing to build from.
+        rec = self._make_recording(tmp_path, with_sidecars=(38,))
+        with pytest.raises(SystemExit) as excinfo:
+            self._run(self._make_args(rec, tmp_path / "out"))
+        assert "000039.mp4" in str(excinfo.value)
+
+    def test_explicit_pickles_stay_paired_with_their_videos(self, tmp_path) -> None:
+        # --pickles counts against the FULL resolved list, so it must be
+        # sliced by the same indices or every video gets the wrong pickle.
+        rec = self._make_recording(tmp_path, with_sidecars=())
+        pickles = [f"/gt/{i:06d}_clean.pkl.zst" for i in range(self.N_VIDEOS)]
+        calls = self._run(self._make_args(rec, tmp_path / "out", pickles=pickles))
+
+        assert [c[1] for c in calls] == [
+            "/gt/000038_clean.pkl.zst",
+            "/gt/000039_clean.pkl.zst",
+        ]
+        assert {c[2] for c in calls} == {"clean"}
+
+    def test_bad_spec_is_rejected_before_any_lookup(self, tmp_path) -> None:
+        rec = self._make_recording(tmp_path, with_sidecars=())
+        with pytest.raises(SystemExit) as excinfo:
+            self._run(self._make_args(rec, tmp_path / "out", video_nb="99"))
+        assert "out of range" in str(excinfo.value)
+
+
+class TestRenderSkipsUntrackedVideos:
+    """render works from the tracking that exists, the way clean does.
+
+    A recording is routinely tracked in part -- a subset of its chunks
+    detected, or a run still in progress -- and walking every video only
+    to report a missing pickle per video buries the ones that did work.
+    """
+
+    FIRST, LAST = 20, 50
+    TRACKED = (41, 42, 43)
+
+    def _make_recording(self, tmp_path, tracked=TRACKED):
+        rec = tmp_path / "rec"
+        rec.mkdir()
+        for i in range(self.FIRST, self.LAST):
+            (rec / f"{i:06d}.mp4").touch()
+        clean = rec / TRACKING_DIR / TRACKING_SUBDIRS["clean_data"]
+        clean.mkdir(parents=True)
+        for i in tracked:
+            (clean / f"{i:06d}_New_v1.0.1_clean.pkl.zst").touch()
+        return rec
+
+    def _render(self, rec, *extra):
+        argv = ["yoto", "render", str(rec), "--dataname", "New_v1.0.1", *extra]
+        with patch("yoto.cli._render_single_video") as stub:
+            stub.side_effect = lambda **kw: (kw["vpath"], None)
+            with patch("sys.argv", argv):
+                main()
+        return [c.kwargs["vpath"] for c in stub.call_args_list]
+
+    def test_only_videos_with_a_pickle_are_rendered(self, tmp_path) -> None:
+        rec = self._make_recording(tmp_path)
+        rendered = self._render(rec)
+        assert [os.path.basename(v) for v in rendered] == [
+            f"{i:06d}.mp4" for i in self.TRACKED
+        ]
+
+    def test_the_skip_is_reported(
+        self, tmp_path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rec = self._make_recording(tmp_path)
+        self._render(rec)
+        out = capsys.readouterr().out
+        n_skipped = (self.LAST - self.FIRST) - len(self.TRACKED)
+        assert f"Skipping {n_skipped} video(s)" in out
+
+    def test_a_fully_tracked_recording_reports_no_skip(self, tmp_path) -> None:
+        rec = self._make_recording(tmp_path, tracked=range(self.FIRST, self.LAST))
+        rendered = self._render(rec)
+        assert len(rendered) == self.LAST - self.FIRST
+
+    def test_nothing_tracked_exits_without_rendering(self, tmp_path) -> None:
+        rec = self._make_recording(tmp_path, tracked=())
+        with pytest.raises(SystemExit) as exc:
+            self._render(rec)
+        assert exc.value.code == 1
+
+    def test_raw_mode_looks_for_raw_pickles_only(self, tmp_path) -> None:
+        # A clean pickle must not qualify a video for --raw, which reads
+        # the un-interpolated detections.
+        rec = self._make_recording(tmp_path)
+        raw = rec / TRACKING_DIR / TRACKING_SUBDIRS["raw_data"]
+        raw.mkdir(parents=True)
+        (raw / "000045_New_v1.0.1.pkl.zst").touch()
+        rendered = self._render(rec, "--raw")
+        assert [os.path.basename(v) for v in rendered] == ["000045.mp4"]
+
+    def test_explicit_pkl_bypasses_the_filter(self, tmp_path) -> None:
+        # --pkl names the pickle outright, so the lookup never runs.
+        rec = self._make_recording(tmp_path, tracked=())
+        pkl = tmp_path / "elsewhere.pkl.zst"
+        pkl.touch()
+        rendered = self._render(rec, "--video-nb", "0", "--pkl", str(pkl))
+        assert [os.path.basename(v) for v in rendered] == ["000020.mp4"]
+
+
+class TestParallelCropManifestRebuild:
+    """The crop index is rebuilt once after a parallel render, and only there.
+
+    Workers each rebuild the index after writing their own part, so two
+    finishing at once can leave the last rebuild one part short.  The
+    authoritative pass belongs to the command that writes crops --
+    `detect` has no --crops flag, and reaching for one there crashes a
+    run whose real work had already finished.
+    """
+
+    def _make_recording(self, tmp_path, *, tracked=(41, 42)):
+        rec = tmp_path / "rec"
+        rec.mkdir()
+        for i in tracked:
+            (rec / f"{i:06d}.mp4").touch()
+        clean = rec / TRACKING_DIR / TRACKING_SUBDIRS["clean_data"]
+        clean.mkdir(parents=True)
+        for i in tracked:
+            (clean / f"{i:06d}_New_v1.0.1_clean.pkl.zst").touch()
+        return rec
+
+    def _run(self, argv):
+        with patch("yoto.cli._run_parallel_gnu") as gnu:
+            gnu.side_effect = lambda **kw: (
+                [(v, None) for v in kw["video_paths"]],
+                {},
+                1.0,
+            )
+            with patch("yoto.crops.rebuild_manifest") as rebuild:
+                with patch("sys.argv", argv):
+                    main()
+        return [c.args[0] for c in rebuild.call_args_list]
+
+    def test_parallel_detect_does_not_reach_for_a_crops_flag(self, tmp_path) -> None:
+        rec = self._make_recording(tmp_path)
+        argv = [
+            "yoto",
+            "detect",
+            str(rec),
+            "--dataname",
+            "New_v1.0.1",
+            "--parallel",
+            "2",
+        ]
+        assert self._run(argv) == []
+
+    def test_parallel_render_rebuilds_each_crop_index_once(self, tmp_path) -> None:
+        rec = self._make_recording(tmp_path)
+        out_dir = rec / TRACKING_DIR / TRACKING_SUBDIRS["crop_video"] / "New_v1.0.1"
+        out_dir.mkdir(parents=True)
+        argv = [
+            "yoto",
+            "render",
+            str(rec),
+            "--dataname",
+            "New_v1.0.1",
+            "--parallel",
+            "2",
+            "--crops",
+        ]
+        # Both videos share one output directory: one rebuild, not two.
+        assert self._run(argv) == [str(out_dir)]
+
+    def test_a_parallel_render_without_crops_rebuilds_nothing(self, tmp_path) -> None:
+        rec = self._make_recording(tmp_path)
+        argv = [
+            "yoto",
+            "render",
+            str(rec),
+            "--dataname",
+            "New_v1.0.1",
+            "--parallel",
+            "2",
+        ]
+        assert self._run(argv) == []

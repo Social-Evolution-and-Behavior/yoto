@@ -179,7 +179,7 @@ yoto detect /path/to/frame.jpg --no-yolo
 | `--tag-offset-filter` | `True` | Drop AprilTag decodes whose center is too far from the source YOLO box center — catches misdecodes in padding regions. The dropped box stays in the undecoded pool for `clean` to pick up via YOLO-fill. |
 | `--max-tag-offset-ratio` | `0.6` | Distance threshold for `--tag-offset-filter`, as a fraction of `min(box_w, box_h)` |
 | `--tag-family` | `tag36ARTag` | AprilTag family passed to the decoder. Swap to decode a different family (e.g. `tag25h9`, `tag36h11`) without recompiling |
-| `--max-tag-id` | family-dependent | Drop any decode whose tag ID exceeds this value. 237 for the ARTag family (to reject IDs outside its valid range), 999 for all other families. |
+| `--max-tag-id` | family-dependent | Drop any decode whose tag ID exceeds this value. 239 for the ARTag family (to reject IDs outside its valid range), 999 for all other families. |
 | `--silence-ids` | none | Drop specific tag IDs unconditionally — for IDs known to be misdecode-prone in your setup. Space- or comma-separated: `--silence-ids 12 45` or `--silence-ids 12,45,67`. |
 | `--apriltag-preset` | none | Built-in preset name or path to a JSON file, merged over the defaults |
 | `--batch-size` | `2` | Frames per GPU batch for the fast pipeline. Larger batches amortise NVDEC fetch, NMS dispatch and Python overhead but cost more VRAM. Ignored when `--use-nvdec False`. |
