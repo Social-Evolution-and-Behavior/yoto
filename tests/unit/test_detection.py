@@ -323,3 +323,285 @@ class TestProcessFrameCpu:
         assert yolo_rows[0]["tag_id"] == -1
         assert yolo_rows[0]["confidence"] == pytest.approx(0.91, rel=1e-3)
         mock_detector.detect.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Backup tag classifier (`detect --tag-classifier`)
+# ---------------------------------------------------------------------------
+
+
+def test_collect_all_yolo_boxes_without_classifier_has_no_clf_columns():
+    """The classifier is opt-in: off, the sidecar keeps its original shape."""
+    from yoto.detection import _collect_all_yolo_boxes
+
+    boxes = np.array([[0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 15.0, 15.0]])
+    rows = _collect_all_yolo_boxes(boxes, None, {0: 42}, frame_idx=3)
+    assert len(rows) == 2
+    assert not any(k.startswith("clf_") for k in rows[0])
+    assert rows[0]["tag_id"] == 42 and rows[0]["decoded"] is True
+    assert rows[1]["tag_id"] == -1 and rows[1]["decoded"] is False
+
+
+def test_collect_all_yolo_boxes_records_classifier_per_box():
+    """Each row must carry the classifier answer for *its own* box."""
+    from yoto.constants import (
+        COL_CLF_BIT_MARGIN,
+        COL_CLF_CONFIDENCE,
+        COL_CLF_TAG_ID,
+        COL_CLF_TAG_LOGIT,
+        COL_CLF_TAG_PROB,
+    )
+    from yoto.detection import _collect_all_yolo_boxes
+
+    boxes = np.array([[0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 15.0, 15.0]])
+    clf = (
+        np.array([7, 19], np.int64),
+        np.array([0.91, 0.12], np.float32),
+        np.array([0.99, 0.40], np.float32),
+        np.array([2.3, 0.1], np.float32),
+        np.array([36.8, 8.1], np.float32),
+    )
+    rows = _collect_all_yolo_boxes(boxes, None, {0: 42}, frame_idx=3, clf=clf)
+    assert [r[COL_CLF_TAG_ID] for r in rows] == [7, 19]
+    assert rows[0][COL_CLF_CONFIDENCE] == pytest.approx(0.91, abs=1e-6)
+    assert rows[1][COL_CLF_TAG_PROB] == pytest.approx(0.40, abs=1e-6)
+    # The unsquashed terms land per box too -- a presence logit the sigmoid
+    # would have flattened to 1.0000 survives as its own number.
+    assert rows[0][COL_CLF_TAG_LOGIT] == pytest.approx(36.8, abs=1e-5)
+    assert rows[1][COL_CLF_BIT_MARGIN] == pytest.approx(0.1, abs=1e-6)
+    # The AprilTag answer is untouched: the classifier never overwrites it.
+    assert rows[0]["tag_id"] == 42
+    assert rows[1]["tag_id"] == -1
+
+
+def test_classifier_columns_are_unthresholded():
+    """`detect` records, `clean` decides -- a low-confidence row still lands."""
+    from yoto.constants import COL_CLF_TAG_ID
+    from yoto.detection import _collect_all_yolo_boxes
+
+    boxes = np.array([[0.0, 0.0, 10.0, 10.0]])
+    clf = (
+        np.array([5], np.int64),
+        np.array([0.0001], np.float32),
+        np.array([0.0001], np.float32),
+        np.array([-3.0], np.float32),
+        np.array([-9.0], np.float32),
+    )
+    rows = _collect_all_yolo_boxes(boxes, None, {}, frame_idx=0, clf=clf)
+    assert len(rows) == 1 and rows[0][COL_CLF_TAG_ID] == 5
+
+
+def test_save_clf_logits_round_trips_and_carries_frames(tmp_path):
+    """The npz must reload at the right shape and keep its own frame column."""
+    from yoto.constants import CLF_LOGITS_SUFFIX
+    from yoto.detection import _save_clf_logits
+    from yoto.tag_decode import pack_logits, unpack_logits
+
+    rng = np.random.default_rng(3)
+    raw = [rng.normal(0, 1, (n, 37)).astype(np.float32) for n in (3, 2)]
+    chunks = [pack_logits(a) for a in raw]
+    frames = [np.full(len(a), i, np.int64) for i, a in enumerate(raw)]
+    out_pkl = str(tmp_path / "vid_apriltagDetect14.pkl.zst")
+    yolo_rows = [{} for _ in range(5)]
+
+    _save_clf_logits(chunks, frames, yolo_rows, out_pkl, "model.pt")
+
+    path = tmp_path / f"vid_apriltagDetect14{CLF_LOGITS_SUFFIX}.npz"
+    assert path.is_file()
+    with np.load(path, allow_pickle=False) as z:
+        assert z["logits"].shape == (5, 37)
+        assert z["logits"].dtype == np.float16
+        assert z["frame"].tolist() == [0, 0, 0, 1, 1]
+        # A reader following the old contract divides by `scale`; 1.0 keeps
+        # that arithmetic correct rather than silently rescaling the file.
+        assert float(z["scale"]) == 1.0
+        back = unpack_logits(z["logits"], float(z["scale"]))
+    np.testing.assert_allclose(back, np.concatenate(raw), rtol=1e-3)
+
+
+def test_save_clf_logits_keeps_a_presence_logit_off_the_old_ceiling(tmp_path):
+    """End to end, the sidecar must preserve what detect measured.
+
+    A presence logit of +36.8 (a readable tag) and one of +8.1 (a crop a
+    person confirmed holds no tag) both clipped to the same byte under the
+    retired int8 format, which is how the signal was lost between the model
+    and `clean`.
+    """
+    from yoto.constants import CLF_LOGITS_SUFFIX
+    from yoto.detection import _save_clf_logits
+    from yoto.tag_decode import pack_logits, unpack_logits
+
+    raw = np.zeros((2, 37), np.float32)
+    raw[0, -1], raw[1, -1] = 36.8, 8.1
+    out_pkl = str(tmp_path / "pres_apriltagDetect14.pkl.zst")
+    _save_clf_logits(
+        [pack_logits(raw)], [np.zeros(2, np.int64)], [{}, {}], out_pkl, None
+    )
+    with np.load(
+        tmp_path / f"pres_apriltagDetect14{CLF_LOGITS_SUFFIX}.npz",
+        allow_pickle=False,
+    ) as z:
+        back = unpack_logits(z["logits"], float(z["scale"]))
+    assert back[0, -1] - back[1, -1] == pytest.approx(28.7, abs=0.05)
+
+
+def test_save_clf_logits_handles_no_boxes(tmp_path):
+    """A video where YOLO found nothing still writes a readable sidecar."""
+    from yoto.constants import CLF_LOGITS_SUFFIX
+    from yoto.detection import _save_clf_logits
+
+    out_pkl = str(tmp_path / "empty_apriltagDetect14.pkl.zst")
+    _save_clf_logits([], [], [], out_pkl, None)
+    with np.load(
+        tmp_path / f"empty_apriltagDetect14{CLF_LOGITS_SUFFIX}.npz",
+        allow_pickle=False,
+    ) as z:
+        assert z["logits"].shape[0] == 0 and z["frame"].shape[0] == 0
+
+
+def test_save_clf_logits_flags_misalignment(tmp_path, caplog):
+    """Row counts that disagree with `_yolo` must be reported, not hidden."""
+    import logging
+
+    from yoto.detection import _save_clf_logits
+
+    chunks = [np.zeros((2, 37), np.float16)]
+    frames = [np.zeros(2, np.int64)]
+    out_pkl = str(tmp_path / "mis_apriltagDetect14.pkl.zst")
+    with caplog.at_level(logging.ERROR):
+        _save_clf_logits(chunks, frames, [{}, {}, {}], out_pkl, None)
+    assert "do not align" in caplog.text
+
+
+def test_detect_rejects_classifier_without_nvdec():
+    """The classifier needs the GPU-resident plane the portable path lacks."""
+    import argparse
+
+    from yoto.cli import _run_detect
+
+    args = argparse.Namespace(
+        debug=False,
+        dataname="_apriltagDetect14",
+        tag_offset_filter=True,
+        max_tag_offset_ratio=0.5,
+        tag_classifier="model.pt",
+        use_nvdec=False,
+        no_yolo=False,
+        no_apriltag=False,
+        video="x.mp4",
+    )
+    with pytest.raises(SystemExit, match="use-nvdec"):
+        _run_detect(args)
+
+
+def test_detect_rejects_classifier_without_yolo():
+    """Without YOLO boxes there is nothing for the classifier to read."""
+    import argparse
+
+    from yoto.cli import _run_detect
+
+    args = argparse.Namespace(
+        debug=False,
+        dataname="_apriltagDetect14",
+        tag_offset_filter=True,
+        max_tag_offset_ratio=0.5,
+        tag_classifier="model.pt",
+        use_nvdec=True,
+        no_yolo=True,
+        no_apriltag=False,
+        video="x.mp4",
+    )
+    with pytest.raises(SystemExit, match="no-yolo"):
+        _run_detect(args)
+
+
+def test_no_apriltag_rejected_without_nvdec():
+    """The flag only exists on the fast path, like the classifier."""
+    import argparse
+
+    from yoto.cli import _run_detect
+
+    args = argparse.Namespace(
+        debug=False,
+        dataname="_apriltagDetect14",
+        tag_offset_filter=True,
+        max_tag_offset_ratio=0.5,
+        tag_classifier=None,
+        use_nvdec=False,
+        no_yolo=False,
+        no_apriltag=True,
+        video="x.mp4",
+    )
+    with pytest.raises(SystemExit, match="no-apriltag"):
+        _run_detect(args)
+
+
+def test_no_apriltag_keeps_yolo_and_classifier_rows():
+    """With the decoder off, the YOLO+classifier sidecar must still be built.
+
+    This is the whole point of the flag: an empty main pickle but a full
+    `_yolo` sidecar, so the two readers can be compared.
+    """
+    from yoto.constants import COL_CLF_TAG_ID
+    from yoto.detection import _process_frame_precomposited
+
+    boxes = np.array([[0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 15.0, 15.0]])
+    clf = (
+        np.array([7, 19], np.int64),
+        np.array([0.9, 0.2], np.float32),
+        np.array([0.99, 0.3], np.float32),
+        np.array([2.0, 0.3], np.float32),
+        np.array([30.0, 1.0], np.float32),
+    )
+    det, quads, yolo = _process_frame_precomposited(
+        3,
+        None,  # no composite is built when the decoder is off
+        [],
+        [],
+        [],
+        boxes,
+        {},
+        None,  # no detector either
+        confs_np=None,
+        clf=clf,
+        no_apriltag=True,
+    )
+    assert det == [] and quads == []
+    assert len(yolo) == 2
+    assert [r[COL_CLF_TAG_ID] for r in yolo] == [7, 19]
+    # AprilTag produced nothing, so every row is undecoded.
+    assert all(r["decoded"] is False and r["tag_id"] == -1 for r in yolo)
+
+
+def test_composite_is_none_still_returns_nothing_normally():
+    """Without the flag, a missing composite must keep the old behaviour."""
+    from yoto.detection import _process_frame_precomposited
+
+    out = _process_frame_precomposited(0, None, [], [], [], np.zeros((0, 4)), {}, None)
+    assert out == ([], [], [])
+
+
+def test_image_detect_records_apriltag_params(tmp_path: Any) -> None:
+    """The resolved AprilTag parameters land in attrs, preset merged in.
+
+    Two runs whose preset file differs must be told apart from the pickles
+    alone, so the params are recorded as used, not as the preset's path.
+    """
+    import cv2
+
+    from yoto.detection import run_detection_images
+
+    img = tmp_path / "blank.png"
+    cv2.imwrite(str(img), np.full((64, 64, 3), 200, np.uint8))
+    preset = tmp_path / "preset.json"
+    preset.write_text('{"params": {"blur": 0.6, "max_hamming": 1}}')
+
+    (df,) = run_detection_images(
+        str(img), output_root=str(tmp_path), no_yolo=True, preset=str(preset)
+    )
+
+    params = df.attrs["yoto_apriltag_params"]
+    assert params["blur"] == pytest.approx(0.6)
+    assert params["max_hamming"] == 1
+    # YOLO-only settings are absent when YOLO did not run.
+    assert "yoto_conf_threshold" not in df.attrs

@@ -24,9 +24,24 @@ from yoto.constants import (
     COL_ASS_TYPE,
     COL_CENTER_X,
     COL_CENTER_Y,
+    COL_CLF_BIT_MARGIN,
     COL_CORNERS,
     COL_DISTANCE,
     CORNER_COLS,
+    DEFAULT_CLF_MIN_MARGIN,
+    DEFAULT_CLF_VERIFY_MAX_HAMMING,
+    DEFAULT_CLF_VERIFY_MIN_RUN,
+    DEFAULT_CLF_VERIFY_MIN_SUPPORT,
+    DEFAULT_CLF_VERIFY_WINDOW,
+    DEFAULT_CLF_MAX_ROUNDS,
+    DEFAULT_CLF_ADMIT_IDS,
+    DEFAULT_CLF_FIND_UNREADABLE,
+    DEFAULT_CLF_ADMIT_MAX_DOUBLE_FRAC,
+    DEFAULT_CLF_ADMIT_MAX_SPEED_VIOL_FRAC,
+    DEFAULT_CLF_ADMIT_READ_FRAC,
+    DEFAULT_CLF_SEED_MIN_READS,
+    DEFAULT_MAX_SPEED_FRAC,
+    DEFAULT_SAME_ANIMAL_FRAC,
     DEFAULT_FINAL_JUMP_PASS,
     DEFAULT_INTERPOLATION_LIMIT,
     DEFAULT_MAX_CONSECUTIVE_MISSES,
@@ -38,7 +53,7 @@ from yoto.constants import (
     DEFAULT_SCALE_SAMPLE_SIZE,
     DEFAULT_TAG_SIZE_MM,
     DEFAULT_YOLO_FILL_LIMIT,
-    MIN_DETECTIONS_PER_ID,
+    MIN_DETECTION_FRAC,
     PICKLE_EXT,
 )
 from yoto.io import (
@@ -194,8 +209,9 @@ def _ensure_wide(frame_data: pd.DataFrame) -> pd.DataFrame:
 def _interpolate_data(
     frame_data: pd.DataFrame,
     limit: int = DEFAULT_INTERPOLATION_LIMIT,
+    whole_gaps_only: bool = False,
 ) -> pd.DataFrame:
-    """Linearly interpolate short gaps in all numeric columns.
+    """Linearly interpolate gaps in all numeric columns.
 
     Corner columns are excluded: a quad is a measurement, not a position
     estimate, so interpolating one produces a tag outline that no longer
@@ -206,23 +222,42 @@ def _interpolate_data(
     frame_data : pd.DataFrame
         Tracking DataFrame with MultiIndex columns.
     limit : int
-        Maximum number of consecutive NaN frames to bridge.
+        Maximum number of consecutive NaN frames to fill.
+    whole_gaps_only : bool
+        When False, up to *limit* frames are filled from **each** end of
+        every interior gap, whatever its length, so a gap longer than
+        *limit* gets a stub at both sides that closes nothing.  Step 3
+        keeps this on purpose, ahead of the jump check.  When True, only
+        gaps of at most *limit* frames are filled, and completely; a
+        longer gap is left untouched, so no position is invented where the
+        tag was never seen on both sides.
 
     Returns
     -------
     pd.DataFrame
-        DataFrame with gaps of at most *limit* frames filled.
+        DataFrame with its interior gaps filled as described above.
     """
     for col in frame_data.columns:
         if (col[-1] if isinstance(col, tuple) else col) in CORNER_COLS:
             continue
-        if pd.api.types.is_numeric_dtype(frame_data[col]):
+        if not pd.api.types.is_numeric_dtype(frame_data[col]):
+            continue
+        if not whole_gaps_only:
             frame_data[col] = frame_data[col].interpolate(
                 method="linear",
                 limit=limit,
                 limit_direction="both",
                 limit_area="inside",
             )
+            continue
+        missing = frame_data[col].isna()
+        if not missing.any():
+            continue
+        # Length of the NaN run each cell belongs to.
+        run_id = (missing != missing.shift()).cumsum()
+        run_len = missing.groupby(run_id).transform("size")
+        filled = frame_data[col].interpolate(method="linear", limit_area="inside")
+        frame_data[col] = filled.where(~missing | (run_len <= limit))
     return frame_data
 
 
@@ -886,6 +921,100 @@ def _prune_ambiguous_tracklets(
     return per_tag_forbidden, pruned_count, affected
 
 
+# ---------------------------------------------------------------------------
+# Classifier verification of YOLO-filled runs
+# ---------------------------------------------------------------------------
+
+
+def _segment_by_identity(
+    rows: np.ndarray[Any, np.dtype[np.int64]],
+    legible: np.ndarray[Any, np.dtype[np.bool_]],
+    clf_logits: np.ndarray[Any, np.dtype[np.float32]],
+    codebook: np.ndarray[Any, np.dtype[np.bool_]],
+    window: int,
+    max_hamming: int,
+) -> list[tuple[int, int, int]]:
+    """Split one filled run into stretches that read as the same tag.
+
+    A single pooled fingerprint per run cannot express the thing that
+    actually goes wrong: a chain that is the right ant for 300 frames and
+    the wrong one for 250.  Pooling the whole run blends the two into a
+    fingerprint matching neither, which reads as "unidentifiable" and
+    condemns the correct half along with the rest.
+
+    So the median slides.  Each window of *window* consecutive legible
+    frames votes for the codeword its pooled bits name, and only when that
+    codeword is within *max_hamming* -- a window spanning the moment the
+    chain jumped holds two tags' bits at once and should abstain, which
+    falling outside the radius makes it do.  Every legible frame then takes
+    the majority vote of the windows covering it.
+
+    Returns ``(first, last, tag_id)`` in positions within *rows*, over
+    legible frames only; the caller places the cut inside the illegible
+    stretches between them.
+    """
+    idx = np.flatnonzero(legible)
+    if idx.size == 0:
+        return []
+    nbits = codebook.shape[1]
+    w = max(1, min(window, idx.size))
+    votes: list[dict[int, int]] = [{} for _ in range(idx.size)]
+    for s in range(idx.size - w + 1):
+        sel = rows[idx[s : s + w]]
+        fp = np.median(clf_logits[sel, :nbits], axis=0) > 0.0
+        d = (fp[None, :] != codebook).sum(1)
+        best = int(np.argmin(d))
+        if int(d[best]) > max_hamming:
+            continue
+        for k in range(s, s + w):
+            votes[k][best] = votes[k].get(best, 0) + 1
+
+    per_frame: list[int] = []
+    for v in votes:
+        per_frame.append(max(v.items(), key=lambda kv: kv[1])[0] if v else -1)
+
+    segs: list[tuple[int, int, int]] = []
+    start = 0
+    for k in range(1, len(per_frame) + 1):
+        if k == len(per_frame) or per_frame[k] != per_frame[start]:
+            if per_frame[start] >= 0:
+                segs.append((int(idx[start]), int(idx[k - 1]), per_frame[start]))
+            start = k
+    return segs
+
+
+def _cut_between(
+    x: np.ndarray[Any, np.dtype[np.float64]],
+    y: np.ndarray[Any, np.dtype[np.float64]],
+    lo: int,
+    hi: int,
+    max_move_px: float,
+) -> int:
+    """Where, between two differently-identified stretches, the chain jumped.
+
+    The bits are silent across an illegible stretch -- that is what makes it
+    illegible -- but the track is not.  A chain that steps from one animal to
+    another leaves a single frame-to-frame displacement far larger than an
+    ant walking, so the switch is read off the trajectory rather than split
+    down the middle.  Measured on a real swap: 35.5 px against a median step
+    of 1.1 px, one frame after the last legible read of the wrong tag.
+
+    Returns the first position belonging to the later stretch.  With no step
+    standing out, it returns *lo* + 1, which keeps the cut tight against the
+    evidence instead of guessing inside the dark.
+    """
+    if hi <= lo + 1:
+        return hi
+    step = np.hypot(np.diff(x[lo : hi + 1]), np.diff(y[lo : hi + 1]))
+    if step.size == 0 or not np.isfinite(step).any():
+        return lo + 1
+    k = int(np.nanargmax(step))
+    floor = max(3.0 * float(np.nanmedian(step)), float(max_move_px))
+    if not np.isfinite(step[k]) or step[k] < floor:
+        return lo + 1
+    return lo + 1 + k
+
+
 def _maybe_save_snapshot(
     frame_data: pd.DataFrame,
     snapshot_dir: str | None,
@@ -1210,9 +1339,113 @@ def compute_pixel_scale(
     return median_side_px, mm_per_px, n_samples
 
 
+def _usable_margins(
+    undecoded_df: pd.DataFrame | None,
+    clf_logits: np.ndarray[Any, np.dtype[np.float32]] | None,
+    clf_codebook: np.ndarray[Any, np.dtype[np.float32]] | None,
+) -> np.ndarray[Any, np.dtype[np.float32]] | None:
+    """The per-box bit margins, when the classifier inputs can be trusted.
+
+    The registry (and the read-based admission at step 1) needs logits, a
+    codebook, and the margin column that tells a legible box from an
+    illegible one.  Any of them missing or malformed returns None, and the
+    legacy path runs instead, unchanged.
+    """
+    if undecoded_df is None or clf_logits is None or clf_codebook is None:
+        return None
+    nbits = int(np.asarray(clf_codebook).shape[1])
+    lg_shape = np.asarray(clf_logits).shape
+    if COL_CLF_BIT_MARGIN not in undecoded_df.columns:
+        logger.error(
+            "the YOLO sidecar carries no %s column, so legible frames "
+            "cannot be told from illegible ones -- skipping "
+            "classifier verification",
+            COL_CLF_BIT_MARGIN,
+        )
+        return None
+    if len(lg_shape) != 2 or lg_shape != (len(undecoded_df), nbits + 1):
+        logger.error(
+            "classifier logits have shape %s; expected (%d, %d) to match "
+            "the undecoded boxes and the %d-bit codebook -- skipping "
+            "classifier verification",
+            lg_shape,
+            len(undecoded_df),
+            nbits + 1,
+            nbits,
+        )
+        return None
+    margins = undecoded_df[COL_CLF_BIT_MARGIN].to_numpy(np.float32)
+    return margins if margins.any() else None
+
+
+def _admit_by_reads(
+    counts_by_id: dict[int, int],
+    min_detections: int,
+    undecoded_df: pd.DataFrame,
+    clf_logits: Any,
+    clf_codebook: Any,
+    margins: np.ndarray[Any, np.dtype[np.float32]],
+    *,
+    n_frames: int,
+    nb_tags: int | None,
+    min_margin: float,
+    max_hamming: int,
+    v_max: float,
+) -> list[dict[str, Any]]:
+    """Ids below the decode floor that the classifier reads as one animal.
+
+    Ranked by reads.  With *nb_tags*, no more than the shortfall is admitted:
+    the count of animals is known, and an extra id would be a fabrication.
+    """
+    from yoto.fill_tracklets import read_support
+
+    below = sorted(t for t, n in counts_by_id.items() if 1 <= n < min_detections)
+    if not below:
+        return []
+    support = read_support(
+        undecoded_df,
+        clf_logits,
+        clf_codebook,
+        margins,
+        below,
+        min_margin=min_margin,
+        max_hamming=max_hamming,
+        v_max=v_max if np.isfinite(v_max) else float("inf"),
+    )
+    need = max(1, int(np.ceil(DEFAULT_CLF_ADMIT_READ_FRAC * n_frames)))
+    good = [
+        {"tag_id": t, "decodes": counts_by_id[t], **s}
+        for t, s in support.items()
+        if s["reads"] >= need
+        and s["double_frac"] <= DEFAULT_CLF_ADMIT_MAX_DOUBLE_FRAC
+        and s["speed_viol_frac"] <= DEFAULT_CLF_ADMIT_MAX_SPEED_VIOL_FRAC
+    ]
+    good.sort(key=lambda a: -a["reads"])
+    if nb_tags:
+        above = sum(n >= min_detections for n in counts_by_id.values())
+        good = good[: max(0, int(nb_tags) - above)]
+    for a in good:
+        a["reads"] = int(a["reads"])
+        a["double_frac"] = round(float(a["double_frac"]), 4)
+        a["speed_viol_frac"] = round(float(a["speed_viol_frac"]), 4)
+        logger.info(
+            "admitting tag %d below the %d-decode floor: %d decodes, %d legible "
+            "classifier reads (%.1f%% double, %.1f%% too fast)",
+            a["tag_id"],
+            min_detections,
+            a["decodes"],
+            a["reads"],
+            100 * a["double_frac"],
+            100 * a["speed_viol_frac"],
+        )
+    return good
+
+
 def clean_tracking_data(
     frame_data: pd.DataFrame,
-    min_detections: int = MIN_DETECTIONS_PER_ID,
+    min_detections: int | None = None,
+    min_detection_frac: float = MIN_DETECTION_FRAC,
+    nb_tags: int | None = None,
     interpolation_limit: int = DEFAULT_INTERPOLATION_LIMIT,
     max_jump_distance: float = DEFAULT_MAX_JUMP_DISTANCE,
     undecoded_df: pd.DataFrame | None = None,
@@ -1224,17 +1457,34 @@ def clean_tracking_data(
     min_gap_recovery_frames: int = DEFAULT_MIN_GAP_RECOVERY_FRAMES,
     final_jump_pass: bool = DEFAULT_FINAL_JUMP_PASS,
     tag_size_mm: float = DEFAULT_TAG_SIZE_MM,
+    clf_logits: np.ndarray[Any, np.dtype[Any]] | None = None,
+    clf_codebook: np.ndarray[Any, np.dtype[Any]] | None = None,
+    clf_verify_min_run: int = DEFAULT_CLF_VERIFY_MIN_RUN,
+    clf_verify_max_hamming: int = DEFAULT_CLF_VERIFY_MAX_HAMMING,
+    clf_verify_min_support: int = DEFAULT_CLF_VERIFY_MIN_SUPPORT,
+    clf_min_margin: float = DEFAULT_CLF_MIN_MARGIN,
+    clf_verify_window: int = DEFAULT_CLF_VERIFY_WINDOW,
+    clf_max_rounds: int = DEFAULT_CLF_MAX_ROUNDS,
+    clf_seed_min_reads: int = DEFAULT_CLF_SEED_MIN_READS,
+    clf_admit_ids: bool = DEFAULT_CLF_ADMIT_IDS,
+    clf_find_unreadable: bool = DEFAULT_CLF_FIND_UNREADABLE,
+    same_animal_frac: float = DEFAULT_SAME_ANIMAL_FRAC,
+    max_speed_frac: float = DEFAULT_MAX_SPEED_FRAC,
     debug_snapshot_dir: str | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray[Any, np.dtype[Any]], CleaningMetrics]:
     """Clean, interpolate, and validate raw AprilTag tracking data.
 
     Processing steps
     ----------------
-    1. Remove tag IDs with fewer than *min_detections* valid frames.
+    1. Remove tag IDs seen in fewer than *min_detection_frac* of the
+       recording's frames (or fewer than *min_detections* frames, when
+       that absolute override is given).
     2. Stamp ``ass_type`` provenance codes (ORIGINAL / NONE).
     3. Fill short gaps via linear interpolation.
     4. Compute frame-to-frame distances.
-    5. Delete unrealistic jumps (distance > *max_jump_distance*).
+    5. Delete unrealistic jumps (distance > *max_jump_distance*), then
+       drop step 3's interpolation: it serves the jump check only, and
+       every later step works on real positions.
     6. *(Optional, when undecoded_df provided)*:
        a. YOLO-fill — forward+backward chain matching to undecoded boxes.
           Search radius: ``tag_size_px * tag_size_multiplier`` where
@@ -1248,8 +1498,14 @@ def clean_tracking_data(
        c. Re-chain on the pruned state with per-tag forbidden sets;
           *rechain_affected_only* restricts candidates to tags that
           had cells pruned in step b.
-       d. Recompute distances.
-       e. Final jump deletion (safety net for residual mistakes).
+       With *clf_logits*, *clf_codebook* and a ``clf_bit_margin`` column
+       on *undecoded_df* all present, a-c are replaced by the tracklet
+       registry (:mod:`yoto.fill_tracklets`): each chain life becomes a
+       numbered tracklet, is read by the classifier, cut where identity or
+       trajectory breaks, and placed under one-box / one-animal / speed
+       rules before anything is written.  Without them, a-c run unchanged.
+       e. Recompute distances.
+       f. Final jump deletion (safety net for residual mistakes).
     7. *(Optional, experimental — gated by* ``recover_long_gaps`` *)*:
        For each tag with a NaN gap longer than *min_gap_recovery_frames*,
        match each gap frame to the closest unclaimed undecoded YOLO box
@@ -1262,14 +1518,26 @@ def clean_tracking_data(
        interpolation, for A/B comparison.
     9. Final re-interpolation of remaining short gaps and distance
        recompute.  Always runs last so all gaps created by steps 7–8
-       are bridged and the output distances are fresh.
+       are bridged and the output distances are fresh.  On the registry
+       path, interpolated cells that break the speed or same-animal rule
+       are then removed.
 
     Parameters
     ----------
     frame_data : pd.DataFrame
         Raw tracking DataFrame produced by the detection pipeline.
-    min_detections : int
-        Minimum non-NaN detections to keep a tag ID.
+    min_detections : int | None
+        Absolute override: minimum non-NaN detections to keep a tag ID.
+        ``None`` (default) derives it from *min_detection_frac*.
+    min_detection_frac : float
+        Share of the recording a tag must be seen in to be kept.  Scales
+        the threshold with the recording's length so the same colony
+        filmed for ten minutes and for two hours loses the same tags.
+    nb_tags : int | None
+        How many tags the recording actually contains.  Reporting only --
+        it changes no filtering -- but it turns the kept-ID count and the
+        per-frame occupancy into fractions of a known total, and makes the
+        shortfall an explicit number instead of a silent one.
     interpolation_limit : int
         Maximum gap length (frames) for linear interpolation.
     max_jump_distance : float
@@ -1295,6 +1563,45 @@ def clean_tracking_data(
     final_jump_pass : bool
         Experimental.  When True, run an extra ``_delete_jump_blocks``
         round at step 9 on the fully-recovered data.
+    clf_logits : np.ndarray | None
+        ``(n_boxes, nbits + 1)`` classifier logits, row-aligned with
+        *undecoded_df*: bit logits then the presence logit.  Selects the
+        registry path together with *clf_codebook*; either one missing, or
+        malformed, runs the legacy fill.
+    clf_codebook : np.ndarray | None
+        ``(n_ids, nbits)`` codeword matrix indexed by real tag id.
+    clf_verify_min_run : int
+        Shortest tracklet the classifier will judge, in frames.
+    clf_verify_max_hamming : int
+        Largest bit disagreement that still counts as agreement.  Bounded
+        by the codebook's minimum separation — see
+        ``DEFAULT_CLF_VERIFY_MAX_HAMMING`` before raising it.
+    clf_verify_min_support : int
+        Fewest legible boxes a tracklet needs before its verdict is acted on.
+    clf_min_margin : float
+        Bit-margin floor for a box to count as legible.
+    clf_verify_window : int
+        Legible frames pooled per rolling identity window.
+    clf_max_rounds : int
+        Classify / cut / place / re-chain rounds before the registry stops.
+    clf_seed_min_reads : int
+        Registry only: after the rounds, grow chains from free boxes that
+        legibly read as a tag missing at that frame; such a tracklet needs
+        this many legible reads for a verdict.  0 turns seeding off.
+    clf_admit_ids : bool
+        Step 1: keep an id below the decode floor when the classifier reads
+        it as one coherent animal -- at least one decode, enough legible
+        reads, almost never two at once, never faster than the speed bound.
+        With *nb_tags*, at most the missing number are admitted.
+    clf_find_unreadable : bool
+        Registry only, with *nb_tags*: when ids are still missing after
+        step 6, look for tags that look like a tag but never read (a covered
+        code) and write each, up to the missing number, under a placeholder
+        id from ``PLACEHOLDER_TAG_ID_BASE``.  See :mod:`yoto.fill_unreadable`.
+    same_animal_frac : float
+        Two tags closer than this many tag widths are one animal.
+    max_speed_frac : float
+        Fastest believable non-decoded movement, in tag widths per frame.
 
     Returns
     -------
@@ -1322,22 +1629,90 @@ def clean_tracking_data(
 
     id_list = np.unique(frame_data.columns.get_level_values(0))
     n_input_ids = len(id_list)
+    clf_margins = _usable_margins(undecoded_df, clf_logits, clf_codebook)
 
     # --- Step 1: remove low-count IDs ---
+    # The threshold is a share of the recording, not a frame count: a tag
+    # seen in 0.5% of a two-hour video is as spurious as one seen in 0.5%
+    # of a one-minute clip, and a fixed count calls one of those wrong.
+    # At least one detection is always required, so a clip short enough to
+    # round the threshold to zero still drops empty columns.
+    if min_detections is None:
+        min_detections = max(1, int(round(min_detection_frac * len(frame_data.index))))
+    # What fell below the floor is kept, ranked, rather than discarded
+    # silently.  With nb_tags known the shortfall is a real quantity, and
+    # the strongest of these are its likeliest explanation: a tag seen 81
+    # times against a floor of 90 is a different animal from one seen once.
+    counts_by_id = {
+        int(t): int(frame_data[t][COL_CENTER_X].notna().sum()) for t in id_list
+    }
+    admitted: list[dict[str, Any]] = []
+    if clf_admit_ids and not np.isfinite(median_tag_side_px):
+        # The speed check is what tells one animal from scattered misreads;
+        # without a measured tag size it cannot run, so nothing is admitted.
+        logger.warning("no tag size measured -- not admitting ids on classifier reads")
+    elif clf_admit_ids and clf_margins is not None and undecoded_df is not None:
+        admitted = _admit_by_reads(
+            counts_by_id,
+            min_detections,
+            undecoded_df,
+            clf_logits,
+            clf_codebook,
+            clf_margins,
+            n_frames=len(frame_data.index),
+            nb_tags=nb_tags,
+            min_margin=clf_min_margin,
+            max_hamming=clf_verify_max_hamming,
+            v_max=max_speed_frac * median_tag_side_px,
+        )
+    admitted_ids = {a["tag_id"] for a in admitted}
+    below_floor: list[tuple[int, int]] = []
     for tag_id in id_list:
-        non_na_x = frame_data[tag_id][COL_CENTER_X].notna().sum()
-        if non_na_x < min_detections:
+        non_na_x = counts_by_id[int(tag_id)]
+        if non_na_x < min_detections and int(tag_id) not in admitted_ids:
+            below_floor.append((int(tag_id), int(non_na_x)))
             columns_to_drop = [col for col in frame_data.columns if col[0] == tag_id]
             frame_data = frame_data.drop(columns=columns_to_drop)
+    below_floor.sort(key=lambda kv: -kv[1])
 
     frame_data.columns = frame_data.columns.remove_unused_levels()
     id_list = np.unique(frame_data.columns.get_level_values(0))
+    n_decoded_ids = len(id_list) - len(admitted_ids & {int(t) for t in id_list})
 
     if len(id_list) == 0:
         raise EmptyTrackingError(
             f"No tag reached the min_detections={min_detections} threshold "
-            f"({n_input_ids} raw ID(s) in input)."
+            f"({min_detection_frac:.3%} of {len(frame_data.index)} frames; "
+            f"{n_input_ids} raw ID(s) in input)."
         )
+
+    # The count the user gave against the count the floor produced.  Said
+    # out loud because the two disagreeing is the single most useful signal
+    # the stage has: it means either a tagged animal is missing from the
+    # output, or something was decoded that cannot be in the colony.  The
+    # number changes no filtering, so this is a report, never a correction.
+    if nb_tags:
+        if len(id_list) < nb_tags:
+            logger.warning(
+                "%d of %d tags found -- %d missing. Best candidates below the "
+                "%d-detection floor: %s",
+                len(id_list),
+                nb_tags,
+                nb_tags - len(id_list),
+                min_detections,
+                ", ".join(
+                    f"tag {i} ({n})" for i, n in below_floor[: nb_tags - len(id_list)]
+                )
+                or "none",
+            )
+        elif len(id_list) > nb_tags:
+            logger.warning(
+                "%d tags kept but the recording is said to hold %d: %d ID(s) "
+                "are decoding spuriously and will be tracked as real tags.",
+                len(id_list),
+                nb_tags,
+                len(id_list) - nb_tags,
+            )
 
     # Baseline metrics (before any cleaning).
     total_samples = int(len(frame_data.index) * len(id_list))
@@ -1387,10 +1762,33 @@ def clean_tracking_data(
     after_5 = frame_data.xs(COL_CENTER_X, axis=1, level=1)[id_list].notna().values
     jump_deleted_count += int((before_5 & ~after_5).sum())
 
+    # Step 3's interpolation exists for the jump check above and nothing
+    # else: it is drawn before any YOLO box is known, and a gap longer than
+    # the limit gets a stub at each end that closes nothing.  Drop it here
+    # so every later step sees only real positions; step 9 interpolates
+    # again, closing short gaps only.
+    for tag_id in id_list:
+        interp = frame_data[(tag_id, COL_ASS_TYPE)] == ASS_TYPE_INTERPOLATED
+        if interp.any():
+            frame_data.loc[
+                interp,
+                [
+                    (tag_id, COL_CENTER_X),
+                    (tag_id, COL_CENTER_Y),
+                    (tag_id, COL_DISTANCE),
+                ],
+            ] = np.nan
+            frame_data.loc[interp, (tag_id, COL_ASS_TYPE)] = ASS_TYPE_NONE
+
     tag_size_px: float = float("inf")
     yolo_filled_count = 0
     yolo_pruned_count = 0
     yolo_rechained_count = 0
+    clf_counts: dict[str, int] = {}
+    clf_candidates: list[dict[str, Any]] = []
+    unreadable: list[dict[str, Any]] = []
+    unreadable_counts: dict[str, int] = {}
+    use_registry = False
 
     if undecoded_df is not None:
         tag_size_px = (
@@ -1399,81 +1797,185 @@ def clean_tracking_data(
         dist_max = tag_size_px * tag_size_multiplier
         by_frame = _build_box_lookup(undecoded_df)
 
-        # --- Step 6a: initial YOLO-fill (all tags, no forbidden) ---
-        yolo_filled_count, claims = _fill_via_yolo(
-            frame_data,
-            id_list,
-            undecoded_df,
-            tag_size_px=tag_size_px,
-            tag_size_multiplier=tag_size_multiplier,
-            yolo_fill_limit=yolo_fill_limit,
-            max_consecutive_misses=max_consecutive_misses,
-        )
-        _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6a_after_fill")
+        margins = clf_margins
+        use_registry = margins is not None
 
-        # --- Step 6b: prune ambiguous tracklets ---
-        # Detect (frame, box_id) entries claimed by 2+ tags in the
-        # merged forward+backward claims (forward gives box B to tag
-        # A; backward independently gives the same box to tag B —
-        # both end up at the same exact centroid).  For each tag
-        # involved, clear every non-ORIGINAL cell between the
-        # surrounding ORIGINALs and forbid the ambiguous box from
-        # the next chain pass.
-        per_tag_forbidden, ambig_pruned, affected_tag_indices = (
-            _prune_ambiguous_tracklets(frame_data, id_list, claims)
-        )
-        yolo_pruned_count += ambig_pruned
-        _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6b_after_prune")
+        if use_registry:
+            # --- Step 6 (classifier): the tracklet registry ---
+            # Replaces 6a-6c: every chain life is a numbered tracklet, read
+            # by the classifier, cut where identity or trajectory breaks, and
+            # placed under one-box / one-animal / speed rules before anything
+            # is written.  See yoto.fill_tracklets.
+            from yoto.fill_tracklets import registry_table, run_registry_fill
 
-        # --- Step 6c: re-chain on current state (no reset) ---
-        # Keeps all existing YOLO_INFERRED; only fills new gaps and
-        # excludes the per-tag forbidden boxes from step 6b.
-        candidate_tag_indices: set[int] | None = (
-            affected_tag_indices if rechain_affected_only else None
-        )
-        x_arr, y_arr, t_arr = _extract_tag_arrays(frame_data, id_list)
-        frames_arr = frame_data.index.to_numpy()
+            assert margins is not None and clf_logits is not None
+            assert clf_codebook is not None
+            registry = run_registry_fill(
+                frame_data,
+                id_list,
+                undecoded_df,
+                by_frame,
+                clf_logits=np.asarray(clf_logits, dtype=np.float32),
+                clf_codebook=np.asarray(clf_codebook, dtype=np.float32),
+                margins=margins,
+                tag_size_px=tag_size_px,
+                tag_size_multiplier=tag_size_multiplier,
+                max_consecutive_misses=max_consecutive_misses,
+                yolo_fill_limit=yolo_fill_limit,
+                max_move_px=max_move_px,
+                min_run=clf_verify_min_run,
+                max_hamming=clf_verify_max_hamming,
+                min_support=clf_verify_min_support,
+                min_margin=clf_min_margin,
+                window=clf_verify_window,
+                max_rounds=clf_max_rounds,
+                seed_min_reads=clf_seed_min_reads,
+                same_animal_frac=same_animal_frac,
+                max_speed_frac=max_speed_frac,
+            )
+            clf_counts = dict(registry.counts)
+            clf_candidates = registry.candidates
+            yolo_filled_count = clf_counts["fill_cells_assigned"]
+            _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6_registry")
+            if debug_snapshot_dir:
+                os.makedirs(debug_snapshot_dir, exist_ok=True)
+                registry_table(
+                    registry.tracklets, frame_data.index.to_numpy(), id_list
+                ).to_csv(
+                    os.path.join(debug_snapshot_dir, "registry_tracklets.csv"),
+                    index=False,
+                )
 
-        # Pre-populate claimed_per_frame from existing YOLO_INFERRED
-        # cells so the re-chain can't snap a tag onto a position
-        # another tag already occupies.  A YOLO_INFERRED centroid is
-        # bit-for-bit equal to its source box's centroid in
-        # by_frame, so the position match is exact.
-        claimed_per_frame: dict[int, set[int]] = {}
-        yolo_mask = t_arr == ASS_TYPE_YOLO_INFERRED
-        for i_pos in range(t_arr.shape[0]):
-            if not yolo_mask[i_pos].any():
-                continue
-            f_label = int(frames_arr[i_pos])
-            entry = by_frame.get(f_label)
-            if entry is None:
-                continue
-            boxes_f, box_ids_f = entry
-            for j_tag in np.where(yolo_mask[i_pos])[0]:
-                match = np.where(
-                    (boxes_f[:, 0] == x_arr[i_pos, j_tag])
-                    & (boxes_f[:, 1] == y_arr[i_pos, j_tag])
-                )[0]
-                for m in match:
-                    claimed_per_frame.setdefault(f_label, set()).add(int(box_ids_f[m]))
+            # --- Step 6 (classifier, last stretch): unreadable tags ---
+            # Ids still missing after the registry may be tags whose code
+            # never reads.  Each one found becomes a placeholder tag here, so
+            # 6e-9 (jump check, interpolation and its guard) treat it like
+            # every other tag.
+            n_still_missing = int(nb_tags) - len(id_list) if nb_tags else 0
+            if clf_find_unreadable and n_still_missing > 0:
+                from yoto.fill_unreadable import (
+                    find_unreadable_tracks,
+                    write_unreadable_tracks,
+                )
 
-        yolo_rechained_count, _ = _run_chain_pair(
-            x_arr,
-            y_arr,
-            t_arr,
-            frames_arr,
-            by_frame,
-            dist_max=dist_max,
-            max_consecutive_misses=max_consecutive_misses,
-            yolo_fill_limit=yolo_fill_limit,
-            per_tag_forbidden=per_tag_forbidden if per_tag_forbidden else None,
-            candidate_tag_indices=candidate_tag_indices,
-            claimed_per_frame=claimed_per_frame,
-        )
-        _writeback_tag_arrays(frame_data, id_list, x_arr, y_arr, t_arr)
-        _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6c_after_rechain")
+                tracks, unreadable_counts = find_unreadable_tracks(
+                    frame_data,
+                    id_list,
+                    undecoded_df,
+                    clf_logits=np.asarray(clf_logits, dtype=np.float32),
+                    clf_codebook=np.asarray(clf_codebook, dtype=np.float32),
+                    margins=margins,
+                    n_missing=n_still_missing,
+                    tag_size_px=tag_size_px,
+                    dist_max=dist_max,
+                    max_misses=max_consecutive_misses,
+                    min_margin=clf_min_margin,
+                    same_animal_frac=same_animal_frac,
+                    max_speed_frac=max_speed_frac,
+                )
+                frames_index = frame_data.index.to_numpy()
+                for tr in tracks:
+                    info = tr.summary(len(frames_index))
+                    info["first_frame"] = int(frames_index[info.pop("first_pos")])
+                    info["last_frame"] = int(frames_index[info.pop("last_pos")])
+                    unreadable.append(info)
+                frame_data, id_list = write_unreadable_tracks(
+                    frame_data, id_list, tracks, undecoded_df
+                )
+                for tr in tracks:
+                    logger.info(
+                        "unreadable tag found: id %d, %d cells (%.0f%%), never "
+                        "read; pooled bits nearest tag %d (%d bits off, next %d)",
+                        tr.tag_id,
+                        len(tr.pos),
+                        100 * len(tr.pos) / len(frames_index),
+                        tr.nearest_id,
+                        tr.nearest_hamming,
+                        tr.second_hamming,
+                    )
+                # The new columns count as samples, like every kept tag's.
+                added = len(tracks) * len(frames_index)
+                total_samples += added
+                original_missing_count += added
+                _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6_unreadable")
+        else:
+            # --- Step 6a: initial YOLO-fill (all tags, no forbidden) ---
+            yolo_filled_count, claims = _fill_via_yolo(
+                frame_data,
+                id_list,
+                undecoded_df,
+                tag_size_px=tag_size_px,
+                tag_size_multiplier=tag_size_multiplier,
+                yolo_fill_limit=yolo_fill_limit,
+                max_consecutive_misses=max_consecutive_misses,
+            )
+            _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6a_after_fill")
 
-        # --- Step 6d: recompute distances after re-chain ---
+            # --- Step 6b: prune ambiguous tracklets ---
+            # Detect (frame, box_id) entries claimed by 2+ tags in the
+            # merged forward+backward claims (forward gives box B to tag
+            # A; backward independently gives the same box to tag B —
+            # both end up at the same exact centroid).  For each tag
+            # involved, clear every non-ORIGINAL cell between the
+            # surrounding ORIGINALs and forbid the ambiguous box from
+            # the next chain pass.
+            per_tag_forbidden, ambig_pruned, affected_tag_indices = (
+                _prune_ambiguous_tracklets(frame_data, id_list, claims)
+            )
+            yolo_pruned_count += ambig_pruned
+            _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6b_after_prune")
+
+            # --- Step 6c: re-chain on current state (no reset) ---
+            # Keeps all existing YOLO_INFERRED; only fills new gaps and
+            # excludes the per-tag forbidden boxes from step 6b.
+            candidate_tag_indices: set[int] | None = (
+                affected_tag_indices if rechain_affected_only else None
+            )
+            x_arr, y_arr, t_arr = _extract_tag_arrays(frame_data, id_list)
+            frames_arr = frame_data.index.to_numpy()
+
+            # Pre-populate claimed_per_frame from existing YOLO_INFERRED
+            # cells so the re-chain can't snap a tag onto a position
+            # another tag already occupies.  A YOLO_INFERRED centroid is
+            # bit-for-bit equal to its source box's centroid in
+            # by_frame, so the position match is exact.
+            claimed_per_frame: dict[int, set[int]] = {}
+            yolo_mask = t_arr == ASS_TYPE_YOLO_INFERRED
+            for i_pos in range(t_arr.shape[0]):
+                if not yolo_mask[i_pos].any():
+                    continue
+                f_label = int(frames_arr[i_pos])
+                entry = by_frame.get(f_label)
+                if entry is None:
+                    continue
+                boxes_f, box_ids_f = entry
+                for j_tag in np.where(yolo_mask[i_pos])[0]:
+                    match = np.where(
+                        (boxes_f[:, 0] == x_arr[i_pos, j_tag])
+                        & (boxes_f[:, 1] == y_arr[i_pos, j_tag])
+                    )[0]
+                    for m in match:
+                        claimed_per_frame.setdefault(f_label, set()).add(
+                            int(box_ids_f[m])
+                        )
+
+            yolo_rechained_count, _ = _run_chain_pair(
+                x_arr,
+                y_arr,
+                t_arr,
+                frames_arr,
+                by_frame,
+                dist_max=dist_max,
+                max_consecutive_misses=max_consecutive_misses,
+                yolo_fill_limit=yolo_fill_limit,
+                per_tag_forbidden=per_tag_forbidden if per_tag_forbidden else None,
+                candidate_tag_indices=candidate_tag_indices,
+                claimed_per_frame=claimed_per_frame,
+            )
+            _writeback_tag_arrays(frame_data, id_list, x_arr, y_arr, t_arr)
+            _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6c_after_rechain")
+
+        # --- Step 6e: recompute distances after re-chain ---
         existing_dist = [
             (tid, COL_DISTANCE)
             for tid in id_list
@@ -1483,17 +1985,17 @@ def clean_tracking_data(
             frame_data = frame_data.drop(columns=existing_dist)
         frame_data = _compute_distances(frame_data, id_list)
 
-        # --- Step 6e: final jump deletion ---
-        before_6e = (
+        # --- Step 6f: final jump deletion ---
+        before_6f = (
             frame_data.xs(COL_CENTER_X, axis=1, level=1)[id_list].notna().values.copy()
         )
         for tag_id in id_list:
             frame_data, _ = _delete_jump_blocks(
                 frame_data, tag_id, max_distance=max_jump_distance
             )
-        after_6e = frame_data.xs(COL_CENTER_X, axis=1, level=1)[id_list].notna().values
-        jump_deleted_count += int((before_6e & ~after_6e).sum())
-        _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6e_after_jump")
+        after_6f = frame_data.xs(COL_CENTER_X, axis=1, level=1)[id_list].notna().values
+        jump_deleted_count += int((before_6f & ~after_6f).sum())
+        _maybe_save_snapshot(frame_data, debug_snapshot_dir, "step6f_after_jump")
 
     # --- Step 7 (experimental): long-gap recovery ---
     # Runs on raw NaN gaps (no prior interpolation), so the gap boundaries
@@ -1540,8 +2042,14 @@ def clean_tracking_data(
 
     # --- Step 9: final interpolation and distance recompute ---
     # Always runs last so interpolation fills any gaps created by step 8
-    # and ALL distances are fresh in the output.
-    frame_data = _interpolate_data(frame_data, limit=interpolation_limit)
+    # and ALL distances are fresh in the output.  Unlike step 3, only whole
+    # gaps are closed: nothing checks positions after this step, so a stub
+    # into a long gap would stay in the output as a tag on empty floor.
+    # Step 3's interpolation was dropped after step 5, so every
+    # interpolated cell in the output comes from here.
+    frame_data = _interpolate_data(
+        frame_data, limit=interpolation_limit, whole_gaps_only=True
+    )
     for tag_id in id_list:
         mask = (frame_data[(tag_id, COL_ASS_TYPE)] == ASS_TYPE_NONE) & frame_data[
             (tag_id, COL_CENTER_X)
@@ -1560,6 +2068,23 @@ def clean_tracking_data(
             stale = frame_data[(tag_id, COL_ASS_TYPE)] != ASS_TYPE_ORIGINAL
             frame_data.loc[stale, corner_cols] = np.nan
 
+    # Interpolation has run after the last jump check, so on the registry
+    # path the line it drew is tested here: a bridge faster than an ant, or
+    # a guess sitting on another tag, is removed.  The legacy path keeps
+    # today's behaviour.
+    if use_registry:
+        from yoto.fill_tracklets import guard_interpolation
+
+        clf_counts.update(
+            guard_interpolation(
+                frame_data,
+                id_list,
+                tag_size_px,
+                same_animal_frac=same_animal_frac,
+                max_speed_frac=max_speed_frac,
+            )
+        )
+
     existing_dist = [
         (tid, COL_DISTANCE)
         for tid in id_list
@@ -1570,6 +2095,19 @@ def clean_tracking_data(
     frame_data = _compute_distances(frame_data, id_list)
 
     # --- Metrics ---
+    from yoto.fill_tracklets import empty_counts as empty_fill_counts
+
+    # How many tags are actually located on a given frame.  Reported
+    # against nb_tags when it is known, because the bare count says
+    # nothing: 27 located is good out of 30 and poor out of 60.
+    located_per_frame = (
+        frame_data.xs(COL_CENTER_X, axis=1, level=1)[id_list].notna().sum(axis=1)
+    )
+    occupancy_mean = float(located_per_frame.mean())
+    occupancy_median = float(located_per_frame.median())
+    occupancy_min = int(located_per_frame.min())
+    occupancy_max = int(located_per_frame.max())
+
     ass_types_after = frame_data.xs(COL_ASS_TYPE, axis=1, level=1)[id_list]
     filled_count = int((ass_types_after == ASS_TYPE_INTERPOLATED).values.sum())
     yolo_inferred_count = int((ass_types_after == ASS_TYPE_YOLO_INFERRED).values.sum())
@@ -1579,7 +2117,22 @@ def clean_tracking_data(
     total_detections = original_good_count + jump_deleted_count
 
     metrics: CleaningMetrics = {
+        "min_detections": int(min_detections),
+        "n_input_ids": int(n_input_ids),
+        "n_kept_ids": int(len(id_list)),
+        "nb_tags": int(nb_tags or 0),
+        "n_missing_ids": (max(0, int(nb_tags) - int(len(id_list))) if nb_tags else 0),
+        "occupancy_mean": occupancy_mean,
+        "occupancy_median": occupancy_median,
+        "occupancy_min": occupancy_min,
+        "occupancy_max": occupancy_max,
+        "occupancy_frac": (occupancy_mean / nb_tags) if nb_tags else 0.0,
         "total_samples": total_samples,
+        # The colony's cells, not only the tracked tags': with 20 of 40 tags
+        # found, coverage over the 20 alone would read as nearly complete.
+        "expected_samples": max(
+            total_samples, int(len(frame_data.index)) * int(nb_tags or 0)
+        ),
         "total_detections": total_detections,
         "final_count": final_count,
         "original_good_count": original_good_count,
@@ -1608,6 +2161,24 @@ def clean_tracking_data(
         ),
         "yolo_pruned_count": yolo_pruned_count,
         "yolo_rechained_count": yolo_rechained_count,
+        "clf_runs_checked": clf_counts.get("clf_runs_checked", 0),
+        "clf_segments_wrong": clf_counts.get("clf_segments_wrong", 0),
+        "clf_cells_reassigned": clf_counts.get("clf_cells_reassigned", 0),
+        "clf_cells_rejected": clf_counts.get("clf_cells_rejected", 0),
+        "clf_cells_refilled": clf_counts.get("clf_cells_refilled", 0),
+        "clf_runs_no_opinion": clf_counts.get("clf_runs_no_opinion", 0),
+        "clf_candidates": len(clf_candidates),
+        "clf_ids_admitted": len(admitted),
+        "n_decoded_ids": int(n_decoded_ids),
+        "clf_unreadable_found": len(unreadable),
+        "clf_unreadable_cells": int(sum(u["cells"] for u in unreadable)),
+        # The registry's counts, at zero on the legacy path, so the key set
+        # does not depend on which path ran.
+        **{
+            k: int(clf_counts.get(k, 0))
+            for k in empty_fill_counts()
+            if not k.startswith("clf_")
+        },
         "long_gap_recovered_count": long_gap_recovered_count,
         "final_jump_deleted_count": final_jump_deleted_count,
         "tag_size_px": tag_size_px,
@@ -1627,6 +2198,8 @@ def clean_tracking_data(
     frame_data.attrs["yoto_version"] = __version__
     frame_data.attrs["yoto_stage"] = "clean"
     frame_data.attrs["yoto_cleaned_utc"] = datetime.now(timezone.utc).isoformat()
+    frame_data.attrs["yoto_nb_tags"] = int(nb_tags) if nb_tags else None
+    frame_data.attrs["yoto_below_floor_ids"] = below_floor
     frame_data.attrs["yoto_tag_size_px"] = tag_size_px
     frame_data.attrs["yoto_tag_size_multiplier"] = tag_size_multiplier
     frame_data.attrs["yoto_max_move_px"] = max_move_px
@@ -1636,6 +2209,25 @@ def clean_tracking_data(
     frame_data.attrs["yoto_yolo_pruned_count"] = yolo_pruned_count
     frame_data.attrs["yoto_yolo_rechained_count"] = yolo_rechained_count
     frame_data.attrs["yoto_rechain_affected_only"] = rechain_affected_only
+    frame_data.attrs["yoto_clf_verify"] = use_registry
+    frame_data.attrs["yoto_clf_verify_min_run"] = clf_verify_min_run
+    frame_data.attrs["yoto_clf_verify_max_hamming"] = clf_verify_max_hamming
+    frame_data.attrs["yoto_clf_verify_min_support"] = clf_verify_min_support
+    frame_data.attrs["yoto_clf_min_margin"] = clf_min_margin
+    frame_data.attrs["yoto_clf_verify_window"] = clf_verify_window
+    frame_data.attrs.update({f"yoto_{k}": v for k, v in clf_counts.items()})
+    # A summary only: the box arrays are large and mean nothing once the
+    # cells they describe have been written or dropped.
+    frame_data.attrs["yoto_clf_candidates"] = list(clf_candidates)
+    if use_registry:
+        frame_data.attrs["yoto_clf_max_rounds"] = clf_max_rounds
+        frame_data.attrs["yoto_clf_seed_min_reads"] = clf_seed_min_reads
+        frame_data.attrs["yoto_same_animal_frac"] = same_animal_frac
+        frame_data.attrs["yoto_max_speed_frac"] = max_speed_frac
+    frame_data.attrs["yoto_clf_admitted_ids"] = admitted
+    frame_data.attrs["yoto_clf_find_unreadable"] = clf_find_unreadable
+    frame_data.attrs["yoto_clf_unreadable_tracks"] = unreadable
+    frame_data.attrs.update({f"yoto_{k}": v for k, v in unreadable_counts.items()})
     frame_data.attrs["yoto_recover_long_gaps"] = recover_long_gaps
     frame_data.attrs["yoto_min_gap_recovery_frames"] = min_gap_recovery_frames
     frame_data.attrs["yoto_long_gap_recovered_count"] = long_gap_recovered_count
@@ -1649,12 +2241,40 @@ def clean_tracking_data(
     return frame_data, id_list, metrics
 
 
+def coverage_line(metrics: CleaningMetrics) -> str:
+    """The summary's ``raw -> final`` line, over the whole colony.
+
+    With ``--nb-tags`` above the tags found, the denominator is every tag the
+    colony holds, and the share of the tracked tags alone follows in brackets.
+    """
+    n = int(metrics["expected_samples"])
+    tracked = int(metrics["total_samples"])
+    raw, final = int(metrics["total_detections"]), int(metrics["final_count"])
+
+    def pct(k: int, d: int) -> float:
+        return 100.0 * k / d if d else 0.0
+
+    line = (
+        f"  raw: {raw}/{n} ({pct(raw, n):.1f}%)"
+        f"  →  final: {final}/{n} ({pct(final, n):.1f}%)"
+    )
+    if n > tracked:
+        nb = int(metrics["nb_tags"])
+        n_tracked = round(tracked * nb / n)
+        line += (
+            f" of {nb} tags  [{pct(final, tracked):.1f}% of the {n_tracked} tracked]"
+        )
+    return line
+
+
 def clean_video(
     pkl_path: str,
     output_path: str | None = None,
     data_suffix: str = "_apriltagDetect14",
     yolo_fill: bool = True,
-    min_detections: int = MIN_DETECTIONS_PER_ID,
+    min_detections: int | None = None,
+    min_detection_frac: float = MIN_DETECTION_FRAC,
+    nb_tags: int | None = None,
     interp_limit: int = DEFAULT_INTERPOLATION_LIMIT,
     max_jump: float = DEFAULT_MAX_JUMP_DISTANCE,
     yolo_fill_limit: int = DEFAULT_YOLO_FILL_LIMIT,
@@ -1764,6 +2384,8 @@ def clean_video(
     cleaned, _id_list, metrics = clean_tracking_data(
         frame_data,
         min_detections=min_detections,
+        min_detection_frac=min_detection_frac,
+        nb_tags=nb_tags,
         interpolation_limit=interp_limit,
         max_jump_distance=max_jump,
         undecoded_df=undecoded_df,
@@ -1788,15 +2410,7 @@ def clean_video(
             f"  scale: {_mm_per_px:.5f} mm/px "
             f"(median tag side {_side_px:.2f} px, n={_n_scale})"
         )
-    _n = metrics["total_samples"]
-    _raw = metrics["total_detections"]
-    _final = metrics["final_count"]
-    _raw_pct = 100.0 * _raw / _n if _n else 0.0
-    _final_pct = 100.0 * _final / _n if _n else 0.0
-    print(
-        f"  raw: {_raw}/{_n} ({_raw_pct:.1f}%)"
-        f"  →  final: {_final}/{_n} ({_final_pct:.1f}%)"
-    )
+    print(coverage_line(metrics))
     print(
         f"    errors={metrics['original_bad_count']} ({metrics['error_pct']:.2f}%)"
         f" | interp={metrics['filled_count']}"

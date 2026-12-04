@@ -125,8 +125,24 @@ FAST_DECODE_SHARPENING: float = 0.5
 # Data cleaning defaults
 # ---------------------------------------------------------------------------
 
-#: Minimum number of non-NaN detections required to keep a tag ID.
-MIN_DETECTIONS_PER_ID: int = 100
+#: Minimum share of the recording a tag ID must be seen in to be kept.
+#: A fraction rather than a frame count because the same colony filmed for
+#: ten minutes and for two hours should lose the same tags: at a fixed 100
+#: frames, a 1500-frame clip keeps nothing and a 24-hour recording keeps
+#: every spurious decode.  0.005 is 90 frames of an 18 000-frame video,
+#: which is where the fixed threshold of 100 used to sit.
+MIN_DETECTION_FRAC: float = 0.005
+
+#: First synthetic tag ID, for a track that is plainly one animal but
+#: carries no readable identity.
+#:
+#: Reserved rather than allocated here: knowing how many tags a recording
+#: holds (``--nb-tags``) is what tells the pipeline a track may exist with
+#: nowhere to go yet, and the slot is only materialised once something is
+#: actually written into it -- an empty column would show downstream as a
+#: tag that was never there.  The base clears every real family: the
+#: largest shipped codebook, tag36ARTag, has 1001 codes.
+PLACEHOLDER_TAG_ID_BASE: int = 10_000
 
 #: Maximum gap length (frames) that linear interpolation will bridge.
 DEFAULT_INTERPOLATION_LIMIT: int = 5
@@ -330,6 +346,200 @@ COL_BOX_Y2: str = "box_y2"
 COL_ASS_TYPE: str = "ass_type"
 COL_DISTANCE: str = "distance"
 
+# Backup tag classifier, written into the `_yolo` sidecar by `detect` when
+# --tag-classifier is given.  Unthresholded: `detect` records, `clean` decides.
+COL_CLF_TAG_ID: str = "clf_tag_id"
+COL_CLF_CONFIDENCE: str = "clf_confidence"
+#: Presence ("is a tag at all"), kept separate because `clf_confidence` is
+#: already the identity margin multiplied by this, so the two failure modes --
+#: unreadable tag vs. not a tag -- are indistinguishable without it.
+COL_CLF_TAG_PROB: str = "clf_tag_prob"
+#: The presence logit itself, before the sigmoid.  Measured on video 000000,
+#: a readable tag scores about +37 and a reviewed tagless crop about +8 --
+#: both of which are 1.0000 once squashed, because float32 has nothing left
+#: between sigmoid(16) and one.  The probability is kept for readability; this
+#: is the column a threshold can actually be set on.
+COL_CLF_TAG_LOGIT: str = "clf_tag_logit"
+#: Top-two codeword margin, the other factor of `clf_confidence`.  Storing
+#: both factors is what lets a consumer separate "sure it is a tag, cannot
+#: read it" from "legible, probably not a tag" without the logit sidecar.
+COL_CLF_BIT_MARGIN: str = "clf_bit_margin"
+
+#: Suffix of the dense float16 logit sidecar accompanying `_yolo`.
+CLF_LOGITS_SUFFIX: str = "_clf_logits"
+
+# ---------------------------------------------------------------------------
+# Classifier verification of YOLO-filled runs
+# ---------------------------------------------------------------------------
+
+#: Whether `clean` checks its YOLO-filled runs against the tag classifier.
+#: Off by default: it only ever *removes* fill, so turning it on changes the
+#: output of a pipeline that was already tuned without it.
+DEFAULT_CLF_VERIFY: bool = False
+
+#: Shortest YOLO-filled run worth checking, in frames.  A three-frame bridge
+#: between two ORIGINAL decodes is pinned at both ends and almost never the
+#: drift case; checking it would spend a classifier read to risk deleting a
+#: cell that is right.  The long runs are where the chain matcher has room
+#: to walk onto a neighbouring ant.
+DEFAULT_CLF_VERIFY_MIN_RUN: int = 10
+
+#: Largest Hamming distance between a run's pooled fingerprint and the tag's
+#: own codeword that still counts as agreement.
+#:
+#: The bound is a property of the codebook, not a tunable.  tag36ARTag's 240
+#: codewords sit at a minimum distance of 12 from each other -- measured, and
+#: every id's nearest neighbour is at exactly 12 -- which would allow 5.  But
+#: the classifier's bits are canonical by *training*, not by construction:
+#: the crop comes from an axis-aligned YOLO box at whatever angle the ant is
+#: lying at, and the net learned to undo that rotation.  Across the four
+#: rotations the minimum separation falls to 10, and 239 of the 240 ids have
+#: some rotation of another id only 10 bits away, so a 90-degree mistake
+#: lands near a *different* id's codeword.  floor((10-1)/2) = 4 is the
+#: largest radius that cannot reach two codewords at once.
+DEFAULT_CLF_VERIFY_MAX_HAMMING: int = 4
+
+#: Fewest usable boxes a run needs before its verdict is trusted.  Below
+#: this the run is left alone -- too little evidence is a reason to abstain,
+#: never a reason to delete.
+DEFAULT_CLF_VERIFY_MIN_SUPPORT: int = 5
+
+#: Bit-margin floor a box must clear to contribute to an identity read.
+#:
+#: The gate is legibility, not presence.  A tag only reads when it faces the
+#: camera, and an ant walking up the side of the arena carries a perfectly
+#: good tag that no model can see; the presence head still says yes, because
+#: it recognises a tagged *animal* rather than a readable tag.  Admitting
+#: those frames means taking the sign of bit logits near zero, which is
+#: noise dressed up as a confident fingerprint.  The top-two codeword margin
+#: separates the two cleanly: measured over 990 666 boxes of video 000000,
+#: 98.8% of AprilTag-decodable boxes clear 2.0 against 0.9% of the rest.
+DEFAULT_CLF_MIN_MARGIN: float = 2.0
+
+#: Legible frames pooled per rolling window when reading a filled run.
+#:
+#: One median over a whole run cannot express the failure that actually
+#: happens -- right ant for 300 frames, wrong one for 250 -- and blends the
+#: two into a fingerprint matching neither, condemning the correct half with
+#: the rest.  Fifteen frames is enough for the median to outvote a bad read
+#: and short enough to localise a switch to the legible frames around it.
+DEFAULT_CLF_VERIFY_WINDOW: int = 15
+
+#: Two tags closer than this many tag sides at one frame are one animal.
+#:
+#: The unit is ``median_tag_side_px``, the decoded tag's side (19.1 px on the
+#: recording this was calibrated on -- not the YOLO box, which is larger).
+#: Across 398 538 pairs of two *different* rostered tags decoded in the same
+#: frame of video 000000, the closest pair was 1.48 sides apart and the 0.1%
+#: quantile 3.44: two decodes are two real tags, so that is the floor for
+#: genuine proximity.  1.25 sits 4 px under it.  Measured effect there:
+#: pairs below the floor fall from 169 at 1.0 to 96, for 46 cells; 1.4 takes
+#: them to 44 but leaves 1.5 px of margin, too thin to trust elsewhere.
+#: ``clean`` warns when two decodes ever fall inside the radius.
+DEFAULT_SAME_ANIMAL_FRAC: float = 1.25
+
+#: Fastest believable movement, in tag sides per frame, for any position
+#: that is not an AprilTag decode -- inside a fill, at the seam between two
+#: fills, and across an interpolated bridge.
+#:
+#: On video 000000 decoded movement exceeded 1.0 side per frame in 22 of
+#: 100 147 steps, 1.25 once, and 1.5 never; filled steps exceed 1.0 side
+#: 1.6% of the time, because YOLO box centres jitter more than AprilTag
+#: centres.  At 1.0 the bound cut 5 521 fills and the registry lost 17 792
+#: cells against the classifier-off output; at 1.5 it cut 291 and gained
+#: 5 527.  It still stops a chain stepping onto a neighbour more than 1.5
+#: sides away, and every teleport: steps over 100 px went from 31 to 0.
+DEFAULT_MAX_SPEED_FRAC: float = 1.5
+
+#: Rounds of classify -> cut -> place -> re-chain the registry runs before
+#: giving up on settling.  Each round re-chains only into holes the previous
+#: one opened; on video 000000 the rounds placed 22 328, 89, 7, then 0
+#: tracklets.  The cap exists so an oscillation ends.
+DEFAULT_CLF_MAX_ROUNDS: int = 4
+
+#: Legible reads a classifier-seeded tracklet needs for a verdict; 0 turns
+#: seeding off.  A seed is a free box reading as a tag missing at that frame,
+#: grown into a chain after the decode-seeded rounds.  The bar can sit below
+#: ``DEFAULT_CLF_VERIFY_MIN_SUPPORT`` because the seed's own read is
+#: evidence; the value is being measured.
+DEFAULT_CLF_SEED_MIN_READS: int = 0
+
+#: Admit an id below the decode floor on the classifier's evidence (step 1).
+#: Chains only start from decodes, and the floor drops ids decoded rarely --
+#: on video 000000 tags 82 (72 decodes) and 227 (17) are real animals the
+#: classifier reads 8 163 and 6 071 times, and 182 (1 decode) 79 times, while
+#: every misdecoded id has 0-9 reads.  Off by default.
+DEFAULT_CLF_ADMIT_IDS: bool = False
+#: Legible reads an id needs, as a share of the recording's frames (36 on
+#: 18 000 frames).  At least one AprilTag decode is required as well.
+DEFAULT_CLF_ADMIT_READ_FRAC: float = 0.002
+#: Most read frames that may hold two reads of the id: one animal cannot be
+#: in two places, and tracked tags measure at most 0.2%.
+DEFAULT_CLF_ADMIT_MAX_DOUBLE_FRAC: float = 0.02
+#: Most consecutive-read steps that may beat the speed bound (tracked tags
+#: and the admitted three all measure 0).
+DEFAULT_CLF_ADMIT_MAX_SPEED_VIOL_FRAC: float = 0.01
+
+#: ``--clf-long-gaps``: the classifier's long-gap stage -- seeding, admission
+#: and the unreadable-tag search together.  Off by default.
+DEFAULT_CLF_LONG_GAPS: bool = False
+#: The seeding bar ``--clf-long-gaps`` uses unless ``--clf-seed-min-reads``
+#: says otherwise.  On video 000000 a bar of 3 recovered 61 536 cells with no
+#: same-animal pair, speed violation or teleport.
+CLF_LONG_GAPS_SEED_MIN_READS: int = 3
+
+# Unreadable-tag search (the last stretch of the long-gap stage): a tag YOLO
+# and the classifier see as a tag whose code never reads -- on video 000000
+# tag 126, its code partly covered.  Its boxes have a tag's presence logit but
+# bit logits near zero, so it is found by that signature and written under a
+# placeholder id.
+
+#: Run the search (``--clf-long-gaps`` turns it on).
+DEFAULT_CLF_FIND_UNREADABLE: bool = False
+#: Presence logit a box needs to start or carry a tracklet.  The covered tag
+#: measures a median of 19.5; tracked tags 27; empty boxes 10.
+UNREADABLE_SEED_PRESENCE: float = 15.0
+#: Lower presence floor when extending a track's ends frame by frame: a tag
+#: at rest is seen at an angle and dips to 11-13.
+UNREADABLE_EXTEND_PRESENCE: float = 5.0
+#: Largest mean |bit logit| a tracklet may have and still be "silent".  The
+#: covered tag measures 0.34; a legible tag 9-12; unread boxes of tracked
+#: tags 3-4.
+UNREADABLE_MAX_MEAN_ABS_BIT: float = 1.0
+#: Fewest boxes a tracklet needs to count.
+UNREADABLE_MIN_TRACKLET_BOXES: int = 10
+#: A tracklet that stays within this many tag sides of its median ...
+UNREADABLE_STATIC_SIDES: float = 0.5
+#: ... is a fixed object, not a resting ant, when its spot also holds boxes on
+#: at least this share of the video's other frames.
+UNREADABLE_FIXED_SPOT_FRAC: float = 0.02
+#: Frames without a box that end one visit to a spot.  The stay a tracklet
+#: belongs to is not counted against it, so an ant resting at a spot across
+#: several tracklets is not taken for a fixed object.
+UNREADABLE_VISIT_GAP: int = 100
+#: Longest gap, in frames, linked between two pieces of a track.  A resting
+#: ant often drops out of YOLO for over a second (video 0: 67 frames at
+#: (600, 3560) f5967-6018); 60 cut the track there and at its end.
+UNREADABLE_MAX_LINK_GAP: int = 120
+#: How far, in frames, a tracked tag's last (or next) position counts when
+#: asking whether that tag in a gap could be a tracklet.  Kept at 60: wider,
+#: it refuses true tracklets in a busy colony (video 0 lost f6015-7400).
+UNREADABLE_AMBIGUITY_GAP: int = 60
+#: A tracklet is linked across a long gap when its pooled bits are at most
+#: this many bits from the codeword nearest the track's own pooled bits
+#: (video 000000: her pieces 0-4 off; 4, 6 and 8 give the same track).
+UNREADABLE_SIGNATURE_MAX_BITS: int = 4
+#: Longest gap, in frames, a signature link crosses (video 000000: up to
+#: 510 frames between her pieces before f4402).
+UNREADABLE_SIGNATURE_MAX_GAP: int = 1000
+#: Percentile of decoded tags' displacement over a gap that bounds how far a
+#: track may move across it ("reach"), measured per video.
+UNREADABLE_REACH_PERCENTILE: float = 99.0
+#: Extension walk radius, in tag sides (a resting ant barely moves).
+UNREADABLE_EXTEND_SIDES: float = 1.0
+#: Shortest track kept, as a share of the video's frames.
+UNREADABLE_MIN_COVER_FRAC: float = 0.02
+
 # ---------------------------------------------------------------------------
 # Tag corner storage
 # ---------------------------------------------------------------------------
@@ -392,3 +602,182 @@ ASS_TYPE_INTERPOLATED: int = 2
 
 #: Value inferred from an undecoded YOLO box in the same frame.
 ASS_TYPE_YOLO_INFERRED: int = 3
+
+
+# ---------------------------------------------------------------------------
+# Local web servers
+# ---------------------------------------------------------------------------
+
+#: Default port of each yoto tool that serves a page, all different so two
+#: can run at once.  8000 is left to ``mkdocs serve`` (``make docs``); the
+#: live view takes 8720 (set on the branch that carries it).
+YOLO_DATASET_PORT: int = 8710
+
+
+# ---------------------------------------------------------------------------
+# Tag classifier training (``yoto train train-classifier``)
+# ---------------------------------------------------------------------------
+
+#: Share of the testset's videos whose donors are held out for validation
+#: (the last ones in sorted order, at least one).  0.2 holds out 4 of 21 --
+#: exactly the split the shipped ``tag_classifier_v11c_box.pt`` was built on.
+CLF_VAL_VIDEO_FRAC: float = 0.2
+#: With a single video, donors are held out by blocks of this many frames
+#: instead, so neighbouring frames of one tag never sit on both sides.
+CLF_VAL_FRAME_BLOCK: int = 1000
+#: Synthetic training pool size and validation pool size (shipped values).
+CLF_TRAIN_POOL_SIZE: int = 900_000
+CLF_TRAIN_VAL_POOL_SIZE: int = 25_000
+#: Share of pool samples carrying no tag (labelled ``max_tag_id + 1``).
+CLF_TRAIN_NEGATIVE_FRAC: float = 0.08
+#: Pool random seeds: the train pool and the validation pool.
+CLF_TRAIN_POOL_SEED: int = 1
+CLF_TRAIN_VAL_POOL_SEED: int = 2
+#: Training defaults -- the shipped run.  40 epochs is the budget the
+#: shipped model was measured at; 12 epochs left +/-15% run-to-run noise.
+CLF_TRAIN_ARCH: str = "stn-bitcnn"
+CLF_TRAIN_EPOCHS: int = 40
+CLF_TRAIN_SEEDS: tuple[int, ...] = (101,)
+CLF_TRAIN_BATCH: int = 256
+CLF_TRAIN_LR: float = 3e-4
+#: Calibration: the precision the shipped threshold is set at, the sweep
+#: (start, stop, step), the radius matching a box to a clean cell, the
+#: fewest scored boxes a sweep point needs, and the reads an id needs to
+#: count as "read" in the spurious-id report (as in the shipped scoring).
+CLF_CALIB_PRECISION: float = 0.99
+CLF_CALIB_SWEEP: tuple[float, float, float] = (0.50, 0.97, 0.0025)
+CLF_CALIB_MATCH_PX: float = 10.0
+CLF_CALIB_MIN_REF: int = 1000
+CLF_CALIB_SPURIOUS_READS: int = 200
+
+# ---------------------------------------------------------------------------
+# Clean modes (``yoto clean --clean-mode``)
+# ---------------------------------------------------------------------------
+#: ``legacy`` is the v1.1.0 clean, frozen in :mod:`yoto.cleaning_legacy`;
+#: ``prototype`` is :mod:`yoto.cleaning` (classic chain matcher, tracklet
+#: registry with --clf-verify); ``default`` is :mod:`yoto.cleaning_default`.
+CLEAN_MODES: tuple[str, ...] = ("legacy", "prototype", "default")
+DEFAULT_CLEAN_MODE: str = "default"
+
+# --- default clean: reads ---------------------------------------------------
+#: Speed bound for the read check and the final check, in tag sides per
+#: frame, plus a slack in tag sides.  Decoded tags move at most ~1.6 sides
+#: per frame (p99.99, raid and tk videos); 2 leaves room for YOLO jitter.
+READ_SPEED_SIDES: float = 2.0
+READ_SPEED_SLACK_SIDES: float = 1.0
+#: A run of at most this many reads that breaks the speed bound against a
+#: longer neighbouring run is a misread and is deleted.
+MISREAD_MAX_READS: int = 3
+#: The ant's own speed: a step (or gap) is also plausible when it is no
+#: faster than OWN_SPEED_MARGIN x the tag's own speed around it -- the median
+#: speed of its OWN_SPEED_STEPS nearest steps before it, or after it (the
+#: larger), counting only steps at most OWN_SPEED_WINDOW frames long and
+#: within that many frames, and only with at least OWN_SPEED_MIN_STEPS of
+#: them.  A sprinting ant is fast on both sides of a gap; a teleport is not.
+OWN_SPEED_STEPS: int = 5
+OWN_SPEED_MIN_STEPS: int = 3
+OWN_SPEED_WINDOW: int = 15
+OWN_SPEED_MARGIN: float = 1.5
+
+# --- default clean: motion fill (step 6) ------------------------------------
+#: Each tag is tracked with position + velocity (an alpha-beta filter):
+#: the prediction is last position + velocity * frames unseen.
+#: Velocity kept per unseen frame (0.8 = slows by 20% a frame).
+MOTION_DAMP: float = 0.8
+#: Fastest predicted velocity, in tag sides per frame.
+MOTION_VMAX_SIDES: float = 3.0
+#: Weight of the newest step when the velocity is updated.
+MOTION_BETA: float = 0.5
+#: Trust in a velocity that has not yet predicted the tag's moves; grows to
+#: 1 over ``MOTION_MATURITY`` sightings in a row that it predicted, so one
+#: noisy step cannot throw the guess.  A decode does not reset it.
+MOTION_TRUST_START: float = 0.1
+#: A sighting is predicted by the velocity when it lands within this
+#: fraction of the move from the last position: a running ant's moves are,
+#: an ant wobbling on the spot's are not (its trust stays low).
+MOTION_CONSISTENT_FRAC: float = 0.5
+#: Sightings over which trust grows; also the window, in frames, in which a
+#: track counts as established (it picks its box before the others).
+MOTION_MATURITY: int = 15
+#: Search radius, in tag sides, before it grows (= the classic x2 circle).
+MOTION_GATE_SIDES: float = 2.0
+#: Growth of the search radius with frames unseen (x up to 1 + 2 * 0.5) and
+#: with recent speed in tag sides per frame (x up to 1 + 2 * 0.35).
+MOTION_GATE_UNSEEN: float = 0.5
+MOTION_GATE_SPEED: float = 0.35
+#: Smoothing of the recent step length used by the speed term.
+MOTION_STEP_EMA: float = 0.25
+#: A track ends after this many frames with no box.
+MOTION_MAX_MISSES: int = 15
+#: A prediction may not take a box within this many tag sides of another
+#: live track's current position (protects still ants).
+MOTION_PROTECT_SIDES: float = 0.5
+#: Body-direction shaping of the search: distances along the body are
+#: divided by FORWARD ahead and BACKWARD behind, across it by LATERAL.
+HEADING_GATE_FORWARD: float = 1.5
+HEADING_GATE_BACKWARD: float = 0.8
+HEADING_GATE_LATERAL: float = 0.6
+
+# --- default clean: body heading ---------------------------------------------
+#: Walking direction is measured between reads HALF frames before and after.
+HEADING_HALF_WINDOW: int = 3
+#: ... over at least this many tag sides travelled, to count as walking.
+HEADING_MIN_MOVE_SIDES: float = 1.0
+#: Fewest walking samples for an ant's glue offset; fewer -> no heading.
+HEADING_MIN_SAMPLES: int = 30
+#: Heading source codes in the ``heading_src`` column.
+HEADING_SRC_NONE: int = 0
+HEADING_SRC_READ: int = 1
+HEADING_SRC_INTERPOLATED: int = 2
+COL_HEADING: str = "heading"
+COL_HEADING_SRC: str = "heading_src"
+
+# --- default clean: classifier (only with the _clf_logits.npz sidecar) -------
+#: A confident classifier read becomes a fill starting point (an anchor)
+#: when another read or anchor of the tag lies within this many frames at a
+#: reachable distance ...
+ANCHOR_SUPPORT_FRAMES: int = 5
+#: ... and no other YOLO box sits within this many tag sides of it (a
+#: double box on one ant gives no reliable position).
+ANCHOR_ALONE_SIDES: float = 1.0
+#: A filled stretch holding at least this many anchors survives the final
+#: speed check like a stretch holding a decode.
+ANCHOR_PROTECT_READS: int = 10
+#: ... unless it continues another tag's ant: that tag sits on the stretch's
+#: first (or last) spot just before (after) it, and is placed in fewer than
+#: this share of the stretch's frames at that end.  A tag that stays in view
+#: alongside the stretch is a second ant meeting it, not the same ant read
+#: as two tags.
+HANDOVER_MAX_PRESENT: float = 0.5
+#: Confidence used when the classifier checkpoint (and its calibrated
+#: threshold_99) cannot be found -- the shipped model's value.
+DEFAULT_CLF_CONFIDENT: float = 0.6646
+#: Rounds of the final speed check per tag (each removes stretches, or else
+#: trims the single cheapest fill run around an impossible step).
+FINAL_CHECK_ROUNDS: int = 200
+#: Reach over long gaps (default clean): the burst bound (READ_SPEED_SIDES
+#: per frame) is capped by REACH_MARGIN x the REACH_QUANTILE of how far the
+#: video's own ants move, decode to decode, in the same number of frames
+#: (measured at REACH_LAGS; at least REACH_MIN_PAIRS pairs per lag, or the
+#: burst bound alone is used).  An ant does not keep its top speed for 100
+#: frames, so a long gap no longer makes any distance look reachable.
+REACH_LAGS: tuple[int, ...] = (1, 2, 3, 5, 8, 12, 20, 30, 50, 80, 120, 200, 300, 500)
+REACH_QUANTILE: float = 0.999
+REACH_MARGIN: float = 1.5
+REACH_MIN_PAIRS: int = 1000
+#: Look-alike spots (default clean): a fixed spot -- a grid cell of this many
+#: tag sides -- where YOLO finds a box in at least SPOT_MIN_FRAME_FRAC of the
+#: frames, and where nothing is ever decoded (cell or its 8 neighbours), is
+#: debris or a printed look-alike, not an ant: its boxes are neither anchors,
+#: fill candidates nor unreadable-tag candidates.
+SPOT_CELL_SIDES: float = 0.5
+SPOT_MIN_FRAME_FRAC: float = 0.25
+#: Step 9 of the default clean closes whole gaps of at most this many frames
+#: (legacy and prototype keep DEFAULT_INTERPOLATION_LIMIT).  The motion fill
+#: already bridges moving ants; what is left is mostly ants at rest.
+DEFAULT_MODE_INTERPOLATION_LIMIT: int = 10
+#: ... unless crossing the gap needs more than this many tag sides per frame,
+INTERP_SPEED_SIDES: float = 2.0
+#: ... or the line passes within this many tag sides of another tag (two
+#: tags on one spot is one ant carrying two ids).
+SAME_SPOT_SIDES: float = 0.5

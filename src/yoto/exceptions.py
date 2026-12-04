@@ -16,11 +16,13 @@ class VideoReadError(YotoError):
 
 
 class ModelLoadError(YotoError):
-    """Raised when YOLO weights fail to load."""
+    """Raised when a model -- YOLO weights or the tag classifier -- fails to load."""
 
-    def __init__(self, weights_path: str, reason: str = "") -> None:
+    def __init__(
+        self, weights_path: str, reason: str = "", kind: str = "YOLO weights"
+    ) -> None:
         self.weights_path = weights_path
-        msg = f"Failed to load YOLO weights: {weights_path}"
+        msg = f"Failed to load {kind}: {weights_path}"
         if reason:
             msg += f" ({reason})"
         super().__init__(msg)

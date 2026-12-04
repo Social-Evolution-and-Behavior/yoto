@@ -35,12 +35,18 @@ from ultralytics import YOLO
 
 from yoto._types import BBoxArray, GrayImage, Image as ImageType
 from yoto.constants import (
+    CLF_LOGITS_SUFFIX,
     COL_BOX_X1,
     COL_BOX_X2,
     COL_BOX_Y1,
     COL_BOX_Y2,
     COL_CENTER_X,
     COL_CENTER_Y,
+    COL_CLF_BIT_MARGIN,
+    COL_CLF_CONFIDENCE,
+    COL_CLF_TAG_ID,
+    COL_CLF_TAG_LOGIT,
+    COL_CLF_TAG_PROB,
     CORNER_COLS,
     CORNER_DTYPE,
     PICKLE_EXT,
@@ -81,8 +87,18 @@ from yoto.constants import (
     MAX_VALID_TAG_ID,
     default_max_tag_id_for_family,
 )
+from yoto.tag_decode import (
+    classify_crops,
+    crop_pad_of,
+    crop_px_of,
+    gather_boxes,
+    load_classifier,
+    pack_logits,
+    restrict_codebook,
+    tta_of,
+)
 from yoto.exceptions import ModelLoadError
-from yoto.io import corner_row
+from yoto.io import corner_row, strip_pickle_ext
 from yoto.image_processing import (
     contrast_enhance_cv2,
     contrast_enhance_pil,
@@ -623,6 +639,7 @@ def _collect_all_yolo_boxes(
     confs_np: np.ndarray[Any, np.dtype[np.float32]] | None,
     decoded_tag_ids: dict[int, int],
     frame_idx: int,
+    clf: tuple[Any, Any, Any, Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Return one row per YOLO box (decoded or not).
 
@@ -632,27 +649,44 @@ def _collect_all_yolo_boxes(
     decoded-tags pickle: rows with ``decoded == False`` are the YOLO-fill
     source consumed by ``yoto clean``, and rows with ``decoded == True``
     document which YOLO box produced each entry in the main pickle.
+
+    ``clf`` is the optional classifier output for this frame, as
+    ``(tag_id, confidence, tag_prob, bit_margin, tag_logit)`` arrays in box
+    order.  It is recorded unthresholded: ``detect`` reads, ``clean`` decides.
+
+    The confidence is the product of the identity margin and the presence
+    probability, so both factors are stored beside it -- otherwise "certainly
+    a tag but unreadable" cannot be told apart from "readable but probably not
+    a tag".  Both are stored *before* their sigmoid as well, because both
+    saturate: a presence logit of +8 and one of +37 are indistinguishable once
+    squashed, and the gap between them is the whole signal.
     """
     rows: list[dict[str, Any]] = []
     for i, box in enumerate(boxes_np):
         x1, y1, x2, y2 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
         tag_id = decoded_tag_ids.get(i, -1)
-        rows.append(
-            {
-                COL_FRAME: frame_idx,
-                COL_BOX_X1: x1,
-                COL_BOX_Y1: y1,
-                COL_BOX_X2: x2,
-                COL_BOX_Y2: y2,
-                COL_CENTER_X: 0.5 * (x1 + x2),
-                COL_CENTER_Y: 0.5 * (y1 + y2),
-                "confidence": (
-                    float(confs_np[i]) if confs_np is not None else float("nan")
-                ),
-                "decoded": tag_id != -1,
-                "tag_id": tag_id,
-            }
-        )
+        row = {
+            COL_FRAME: frame_idx,
+            COL_BOX_X1: x1,
+            COL_BOX_Y1: y1,
+            COL_BOX_X2: x2,
+            COL_BOX_Y2: y2,
+            COL_CENTER_X: 0.5 * (x1 + x2),
+            COL_CENTER_Y: 0.5 * (y1 + y2),
+            "confidence": (
+                float(confs_np[i]) if confs_np is not None else float("nan")
+            ),
+            "decoded": tag_id != -1,
+            "tag_id": tag_id,
+        }
+        if clf is not None:
+            clf_ids, clf_conf, clf_prob, clf_margin, clf_logit = clf
+            row[COL_CLF_TAG_ID] = int(clf_ids[i])
+            row[COL_CLF_CONFIDENCE] = float(clf_conf[i])
+            row[COL_CLF_TAG_PROB] = float(clf_prob[i])
+            row[COL_CLF_BIT_MARGIN] = float(clf_margin[i])
+            row[COL_CLF_TAG_LOGIT] = float(clf_logit[i])
+        rows.append(row)
     return rows
 
 
@@ -828,6 +862,8 @@ def _process_frame_precomposited(
     silence_ids: np.ndarray[Any, np.dtype[np.int64]] | None = None,
     save_yolo: bool = True,
     save_quads: bool = False,
+    clf: tuple[Any, Any, Any, Any, Any] | None = None,
+    no_apriltag: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -838,6 +874,20 @@ def _process_frame_precomposited(
     Same outputs as :func:`_process_frame_cpu`; skips :func:`_crop_and_pack`
     because the composite and layout metadata are precomputed upstream.
     """
+    if no_apriltag:
+        # TEMPORARY diagnostic path: no decoder, so no tag ids and no quads.
+        # The YOLO boxes and the classifier columns are still produced, which
+        # is the point -- it isolates the classifier from the AprilTag pass.
+        decoded_tag_ids: dict[int, int] = {}
+        detection_rows: list[dict[str, Any]] = []
+        quad_rows: list[dict[str, Any]] = []
+        all_yolo_rows = (
+            _collect_all_yolo_boxes(boxes_np, confs_np, {}, frame_idx, clf=clf)
+            if save_yolo
+            else []
+        )
+        return detection_rows, quad_rows, all_yolo_rows
+
     if composite_gray is None:
         return [], [], []
 
@@ -856,7 +906,7 @@ def _process_frame_precomposited(
         silence_ids=silence_ids,
     )
 
-    quad_rows: list[dict[str, Any]] = []
+    quad_rows = []
     if save_quads:
         cum_widths = np.cumsum([w for (_, w) in crop_shapes])
         quad_rows = _filter_and_reproject_quads(
@@ -872,7 +922,7 @@ def _process_frame_precomposited(
     all_yolo_rows: list[dict[str, Any]] = []
     if save_yolo:
         all_yolo_rows = _collect_all_yolo_boxes(
-            boxes_np, confs_np, decoded_tag_ids, frame_idx
+            boxes_np, confs_np, decoded_tag_ids, frame_idx, clf=clf
         )
 
     return detection_rows, quad_rows, all_yolo_rows
@@ -900,6 +950,7 @@ class _NvdecResult:
         "canvas_x_offsets",
         "boxes",
         "speed",
+        "clf",
     )
 
     def __init__(
@@ -911,7 +962,11 @@ class _NvdecResult:
         xyxy: np.ndarray[Any, np.dtype[np.float32]],
         conf: np.ndarray[Any, np.dtype[np.float32]],
         speed: dict[str, float],
+        clf: tuple[Any, Any, Any, Any] | None = None,
     ) -> None:
+        #: ``(tag_id, confidence, tag_prob, logits)`` for this frame's boxes,
+        #: or None when no classifier was given.
+        self.clf = clf
         self.composite = composite
         self.crop_shapes = crop_shapes
         self.offsets_xy = offsets_xy
@@ -1261,6 +1316,8 @@ def _pynvdec_predict(
     max_det: int = DEFAULT_MAX_DETECTIONS,
     nc: int = 1,
     debug: bool = False,
+    classifier: dict[str, Any] | None = None,
+    skip_composite: bool = False,
 ) -> Iterator[_NvdecResult]:
     """Drop-in generator replacement for ``model.predict(stream=True)``.
 
@@ -1376,7 +1433,26 @@ def _pynvdec_predict(
         per_frame_offsets_xy: list[list[tuple[int, int]]] = []
         per_frame_canvas_x: list[list[int]] = []
 
-        for t, boxes_np in zip(nv12s, boxes_xyxy_cpu_list):
+        clf_crops: list[Any] = []
+        clf_counts: list[int] = []
+        for fi, (t, boxes_np) in enumerate(zip(nv12s, boxes_xyxy_cpu_list)):
+            if classifier is not None:
+                # The raw Y plane, never the composite: the composite is
+                # pad-ratio expanded and sharpened for AprilTag, and the model
+                # was trained on unprocessed pixels.
+                d = nms_out[fi]
+                cx = (d[:, 0] + d[:, 2]) * 0.5
+                cy = (d[:, 1] + d[:, 3]) * 0.5
+                # Scale from the box, not the camera.  The grow factor
+                # reproduces the padding the donors were harvested with; it
+                # is the model's, not this run's --pad-ratio.
+                grow = 1.0 + 2.0 * classifier["crop_pad"]
+                bw = (d[:, 2] - d[:, 0]) * grow
+                bh = (d[:, 3] - d[:, 1]) * grow
+                clf_crops.append(
+                    gather_boxes(t[:frame_h, :], cx, cy, bw, bh, classifier["crop_px"])
+                )
+                clf_counts.append(int(d.shape[0]))
             bounds, offsets_xy, canvas_x_offsets, composite_size = _compute_crop_layout(
                 boxes_np, frame_h, frame_w, pad_ratio
             )
@@ -1385,7 +1461,9 @@ def _pynvdec_predict(
             per_frame_crop_shapes.append(
                 [(y2 - y1, x2 - x1) for (y1, y2, x1, x2) in bounds]
             )
-            if not bounds:
+            if not bounds or skip_composite:
+                # Nothing downstream reads the composite when the AprilTag pass
+                # is off, so skip the pack and the host transfer entirely.
                 per_frame_composites.append(None)
                 continue
             composite_gpu = _build_composite_gpu(
@@ -1396,6 +1474,50 @@ def _pynvdec_predict(
         if debug:
             t_y_copy = time.perf_counter() - t0
 
+        # One forward for every box in the batch (~16 frames x ~55 boxes), then
+        # split back per frame: a per-frame call would leave the GPU idle
+        # between 55-crop launches.
+        per_frame_clf: list[tuple[Any, Any, Any, Any] | None] = [
+            None for _ in range(len(nv12s))
+        ]
+        t_clf = t_clf_cat = t_clf_fwd = 0.0
+        if classifier is not None and clf_crops:
+            import torch
+
+            if debug:
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+
+            batch = torch.cat(clf_crops, 0)
+            if debug:
+                torch.cuda.synchronize()
+                t_clf_cat = time.perf_counter() - t0
+            pr = classify_crops(
+                classifier["model"],
+                batch,
+                classifier["bits"],
+                classifier["id_map"],
+                classifier["tta"],
+            )
+            if debug:
+                torch.cuda.synchronize()
+                t_clf_fwd = time.perf_counter() - t0 - t_clf_cat
+            off = 0
+            for fi, n in enumerate(clf_counts):
+                sl = slice(off, off + n)
+                per_frame_clf[fi] = (
+                    pr.tag_id[sl],
+                    pr.confidence[sl],
+                    pr.tag_prob[sl],
+                    pr.bit_margin[sl],
+                    pr.tag_logit[sl],
+                    pr.logits[sl],
+                )
+                off += n
+            if debug:
+                torch.cuda.synchronize()
+                t_clf = time.perf_counter() - t0
+
         if debug:
             speed = {
                 "preprocess": (t_decode + t_preproc) * 1000.0 / actual_bs,
@@ -1403,6 +1525,9 @@ def _pynvdec_predict(
                 "nms": t_nms * 1000.0 / actual_bs,
                 "box_scale": t_box_scale * 1000.0 / actual_bs,
                 "y_copy": t_y_copy * 1000.0 / actual_bs,
+                "classifier": t_clf * 1000.0 / actual_bs,
+                "clf_cat": t_clf_cat * 1000.0 / actual_bs,
+                "clf_fwd": t_clf_fwd * 1000.0 / actual_bs,
             }
         else:
             speed = {
@@ -1411,6 +1536,9 @@ def _pynvdec_predict(
                 "nms": 0.0,
                 "box_scale": 0.0,
                 "y_copy": 0.0,
+                "classifier": 0.0,
+                "clf_cat": 0.0,
+                "clf_fwd": 0.0,
             }
 
         for i in range(actual_bs):
@@ -1422,6 +1550,7 @@ def _pynvdec_predict(
                 boxes_xyxy_cpu_list[i],
                 boxes_conf_cpu_list[i],
                 speed,
+                per_frame_clf[i],
             )
             yielded += 1
             if yielded >= total:
@@ -1695,6 +1824,7 @@ def run_detection_simple(
         "yoto_max_tag_id": max_tag_id,
         "yoto_no_enhance": no_enhance,
         "yoto_n_frames": num_frames,
+        "yoto_apriltag_params": dict(apriltag_params),
     }
     if not no_yolo:
         extra.update(
@@ -1702,6 +1832,10 @@ def run_detection_simple(
                 "yoto_yolo_weights": yolo_weights,
                 "yoto_pad_ratio": pad_ratio,
                 "yoto_silence_ids": list(silence_ids) if silence_ids else [],
+                "yoto_conf_threshold": conf_threshold,
+                "yoto_iou_threshold": iou_threshold,
+                "yoto_tag_offset_filter": bool(np.isfinite(max_offset_ratio)),
+                "yoto_max_tag_offset_ratio": max_offset_ratio,
             }
         )
     _stamp_attrs(df, video_path, pipeline=pipeline_label, extra=extra)
@@ -1909,9 +2043,14 @@ def run_detection_images(
             "yoto_max_tag_id": max_tag_id,
             "yoto_no_enhance": no_enhance,
             "yoto_n_frames": 1,
+            "yoto_apriltag_params": dict(apriltag_params),
         }
         if not no_yolo:
             img_extra["yoto_yolo_weights"] = yolo_weights
+            img_extra["yoto_pad_ratio"] = pad_ratio
+            img_extra["yoto_conf_threshold"] = conf_threshold
+            img_extra["yoto_tag_offset_filter"] = bool(np.isfinite(max_offset_ratio))
+            img_extra["yoto_max_tag_offset_ratio"] = max_offset_ratio
         _stamp_attrs(df, img_path, pipeline=pipeline_label, extra=img_extra)
 
         pkl_path = os.path.join(data_dir, f"{stem}{data_suffix}{PICKLE_EXT}")
@@ -1921,6 +2060,73 @@ def run_detection_images(
         dfs.append(df)
 
     return dfs
+
+
+def _save_clf_logits(
+    chunks: list[np.ndarray[Any, np.dtype[np.float16]]],
+    frames: list[np.ndarray[Any, np.dtype[np.int64]]],
+    yolo_rows: list[dict[str, Any]],
+    out_pkl: str,
+    model_path: str | None,
+    family: str | None = None,
+    n_ids: int | None = None,
+) -> None:
+    """Write the dense float16 logit sidecar beside the `_yolo` pickle.
+
+    Dense on purpose.  Benchmarked at 990 616 boxes, a dense ``.npy`` loads in
+    milliseconds, while the same values in a pandas object column take 1.637 s.
+
+    ``scale`` stays in the file at 1.0 so a reader that divides by it -- the
+    contract of the earlier int8 format -- stays correct across the change.
+
+    The ``frame`` array ships with it so a consumer can *assert* row alignment
+    against ``_yolo`` instead of trusting it.
+
+    ``family`` and ``n_ids`` name the codebook the bit columns were scored
+    against.  They cost 24 bytes and save every consumer from opening a
+    torch checkpoint to learn which codewords these logits mean: `clean`
+    needs them to check a filled run against the tag it claims to be, and
+    would otherwise have to import torch to read two integers.
+    """
+    base = strip_pickle_ext(out_pkl)
+    path = f"{base}{CLF_LOGITS_SUFFIX}.npz"
+    if not chunks:
+        np.savez_compressed(
+            path,
+            logits=np.zeros((0, 0), np.float16),
+            frame=np.zeros(0, np.int64),
+            scale=np.float32(1.0),
+            model=str(model_path or ""),
+            family=str(family or ""),
+            n_ids=np.int64(n_ids or 0),
+        )
+        return
+    logits = np.concatenate(chunks, 0)
+    frame = np.concatenate(frames, 0)
+    if yolo_rows and len(yolo_rows) != len(logits):
+        # Not fatal -- the logits are a diagnostic, the pickles are the output --
+        # but it means a consumer must not assume row alignment, so say so loudly.
+        logger.error(
+            "classifier logits (%d rows) do not align with the _yolo sidecar "
+            "(%d rows); the npz still carries its own frame column",
+            len(logits),
+            len(yolo_rows),
+        )
+    np.savez_compressed(
+        path,
+        logits=logits,
+        frame=frame,
+        scale=np.float32(1.0),
+        model=str(model_path or ""),
+        family=str(family or ""),
+        n_ids=np.int64(n_ids or 0),
+    )
+    logger.info(
+        "Saved %d classifier logit rows to %s (%.1f MB)",
+        len(logits),
+        os.path.basename(path),
+        logits.nbytes / 1e6,
+    )
 
 
 def run_detection_fast(
@@ -1944,6 +2150,10 @@ def run_detection_fast(
     max_tag_id: int | None = None,
     silence_ids: list[int] | None = None,
     no_enhance: bool = False,
+    tag_classifier: str | None = None,
+    tag_classifier_tta: bool | None = None,
+    allowed_ids: list[int] | None = None,
+    no_apriltag: bool = False,
 ) -> pd.DataFrame:
     """Run the fast (NVDEC) YOLO + AprilTag detection pipeline.
 
@@ -2045,6 +2255,46 @@ def run_detection_fast(
 
     debug_frame_limit = 500
 
+    classifier: dict[str, Any] | None = None
+    if tag_classifier:
+        model, clf_ck, bits = load_classifier(tag_classifier)
+        id_map = None
+        if allowed_ids and bits is not None:
+            bits, id_map = restrict_codebook(bits, allowed_ids)
+        classifier = {
+            "model": model,
+            "bits": bits,
+            "id_map": id_map,
+            "crop_px": crop_px_of(clf_ck),
+            "crop_pad": crop_pad_of(clf_ck),
+            "family": clf_ck.get("family"),
+            "n_ids": clf_ck.get("n_ids"),
+            "tta": (
+                tta_of(clf_ck)
+                if tag_classifier_tta is None
+                else bool(tag_classifier_tta)
+            ),
+        }
+        logger.info(
+            "tag classifier: %s (%s, %d px box-relative crops, pad %g%s)",
+            os.path.basename(tag_classifier),
+            clf_ck.get("arch", "?"),
+            classifier["crop_px"],
+            classifier["crop_pad"],
+            f", {len(id_map)} allowed ids" if id_map is not None else "",
+        )
+        if classifier["tta"]:
+            logger.info("tag classifier: 4-rotation TTA on (from the checkpoint)")
+
+    if no_apriltag:
+        # TEMPORARY flag.  The main pickle will be empty by construction, so
+        # say so loudly rather than let an empty result look like a failure.
+        logger.warning(
+            "--no-apriltag: the AprilTag decoder is OFF.  The main pickle will "
+            "be EMPTY; only the _yolo sidecar%s is produced.",
+            " and the classifier columns" if classifier is not None else "",
+        )
+
     results = _pynvdec_predict(
         video_path,
         seg_module,
@@ -2056,10 +2306,16 @@ def run_detection_fast(
         max_det=DEFAULT_MAX_DETECTIONS,
         nc=yolo_nc,
         debug=debug,
+        classifier=classifier,
+        skip_composite=no_apriltag,
     )
     results_tag: list[dict[tuple[Any, str], Any]] = []
     quads_all: list[dict[str, Any]] = []
     yolo_all: list[dict[str, Any]] = []
+    # Logits stay out of the DataFrame: a row-per-object column of 37-vectors
+    # is the shape that made the old `corners` quads slow to load.
+    clf_logit_chunks: list[np.ndarray[Any, np.dtype[np.float16]]] = []
+    clf_logit_frames: list[np.ndarray[Any, np.dtype[np.int64]]] = []
 
     effective_frames = debug_frame_limit if debug else num_frames
 
@@ -2073,6 +2329,9 @@ def run_detection_fast(
     gpu_ms_nms = 0.0
     gpu_ms_box = 0.0
     gpu_ms_ycopy = 0.0
+    gpu_ms_clf = 0.0
+    gpu_ms_clf_cat = 0.0
+    gpu_ms_clf_fwd = 0.0
     cpu_times: list[float] = []
     n_profiled = 0
 
@@ -2107,10 +2366,21 @@ def run_detection_fast(
             gpu_ms_nms += result.speed["nms"]
             gpu_ms_box += result.speed["box_scale"]
             gpu_ms_ycopy += result.speed["y_copy"]
+            gpu_ms_clf += result.speed.get("classifier", 0.0)
+            gpu_ms_clf_cat += result.speed.get("clf_cat", 0.0)
+            gpu_ms_clf_fwd += result.speed.get("clf_fwd", 0.0)
             n_profiled += 1
 
         boxes_np = result.boxes.xyxy
         confs_np = result.boxes.conf if save_yolo else None
+
+        clf_frame = None
+        if result.clf is not None:
+            clf_ids, clf_conf, clf_prob, clf_margin, clf_logit, clf_logits = result.clf
+            clf_frame = (clf_ids, clf_conf, clf_prob, clf_margin, clf_logit)
+            if len(clf_ids):
+                clf_logit_chunks.append(pack_logits(clf_logits))
+                clf_logit_frames.append(np.full(len(clf_ids), i, np.int64))
 
         fut = executor.submit(
             submit_fn,
@@ -2128,6 +2398,8 @@ def run_detection_fast(
             silence_arr,
             save_yolo,
             save_quads,
+            clf_frame,
+            no_apriltag,
         )
         pending.append(fut)
 
@@ -2161,8 +2433,12 @@ def run_detection_fast(
         gpu_nms_ms = gpu_ms_nms / n_profiled
         gpu_box_ms = gpu_ms_box / n_profiled
         gpu_ycopy_ms = gpu_ms_ycopy / n_profiled
+        gpu_clf_ms = gpu_ms_clf / n_profiled
+        gpu_clf_cat_ms = gpu_ms_clf_cat / n_profiled
+        gpu_clf_fwd_ms = gpu_ms_clf_fwd / n_profiled
+        gpu_clf_rest_ms = gpu_clf_ms - gpu_clf_cat_ms - gpu_clf_fwd_ms
         gpu_post_ms = gpu_nms_ms + gpu_box_ms + gpu_ycopy_ms
-        gpu_sum_ms = gpu_pre_ms + gpu_inf_ms + gpu_post_ms
+        gpu_sum_ms = gpu_pre_ms + gpu_inf_ms + gpu_post_ms + gpu_clf_ms
         observed_fps = n_profiled / wall_elapsed if wall_elapsed > 0 else 0.0
         logger.info(
             "\n--- Debug profile (%d frames, %.2fs wall) ---\n"
@@ -2172,6 +2448,10 @@ def run_detection_fast(
             "    - NMS:                %6.2f ms/frame\n"
             "    - box scale:          %6.2f ms/frame\n"
             "    - composite+copy:     %6.2f ms/frame\n"
+            "  GPU tag classifier:     %6.2f ms/frame\n"
+            "    - cat:                %6.2f ms/frame\n"
+            "    - forward+decode:     %6.2f ms/frame\n"
+            "    - split+host:         %6.2f ms/frame\n"
             "  CPU _process_frame_cpu: %6.2f ms/frame  (max_workers=1)\n"
             "  Observed throughput:   %7.1f fps\n"
             "  GPU-stage ceiling:     %7.1f fps  (sum of GPU stages)\n"
@@ -2184,6 +2464,10 @@ def run_detection_fast(
             gpu_nms_ms,
             gpu_box_ms,
             gpu_ycopy_ms,
+            gpu_clf_ms,
+            gpu_clf_cat_ms,
+            gpu_clf_fwd_ms,
+            gpu_clf_rest_ms,
             cpu_mean_ms,
             observed_fps,
             1000.0 / max(gpu_sum_ms, 1e-9),
@@ -2210,6 +2494,24 @@ def run_detection_fast(
             "yoto_silence_ids": list(silence_ids) if silence_ids else [],
             "yoto_pad_ratio": pad_ratio,
             "yoto_n_frames": effective_frames,
+            "yoto_no_apriltag": no_apriltag,
+            "yoto_tag_classifier": (
+                os.path.basename(tag_classifier) if tag_classifier else None
+            ),
+            # Recorded because each one changes which tags decode: fp16 YOLO
+            # output depends on the batch size, and one moved box changes
+            # every crop in its frame (padding uses the frame's median box).
+            "yoto_batch_size": batch_size,
+            "yoto_target_size": target_size,
+            "yoto_conf_threshold": conf_threshold,
+            "yoto_iou_threshold": iou_threshold,
+            "yoto_tag_offset_filter": bool(np.isfinite(max_offset_ratio)),
+            "yoto_max_tag_offset_ratio": max_offset_ratio,
+            "yoto_tag_classifier_tta": (
+                classifier["tta"] if classifier is not None else None
+            ),
+            "yoto_allowed_ids": list(allowed_ids) if allowed_ids else None,
+            "yoto_apriltag_params": dict(apriltag_params),
         },
     )
     _write_pickle(df, out_pkl)
@@ -2224,6 +2526,19 @@ def run_detection_fast(
             empty_columns=[COL_CENTER_X, COL_CENTER_Y, *CORNER_COLS],
         )
     if save_yolo:
+        empty_cols = [
+            COL_BOX_X1,
+            COL_BOX_Y1,
+            COL_BOX_X2,
+            COL_BOX_Y2,
+            COL_CENTER_X,
+            COL_CENTER_Y,
+            "confidence",
+            "decoded",
+            "tag_id",
+        ]
+        if classifier is not None:
+            empty_cols += [COL_CLF_TAG_ID, COL_CLF_CONFIDENCE, COL_CLF_TAG_PROB]
         _save_sidecar(
             yolo_all,
             out_pkl,
@@ -2231,17 +2546,20 @@ def run_detection_fast(
             "fast",
             suffix="_yolo",
             kind="yolo_boxes",
-            empty_columns=[
-                COL_BOX_X1,
-                COL_BOX_Y1,
-                COL_BOX_X2,
-                COL_BOX_Y2,
-                COL_CENTER_X,
-                COL_CENTER_Y,
-                "confidence",
-                "decoded",
-                "tag_id",
-            ],
+            empty_columns=empty_cols,
+        )
+    if classifier is not None:
+        _save_clf_logits(
+            clf_logit_chunks,
+            clf_logit_frames,
+            yolo_all,
+            out_pkl,
+            # Absolute: the stored path is a fallback for a reader that
+            # needs the codebook, and a relative one only resolves from
+            # the directory detect happened to run in.
+            os.path.abspath(tag_classifier),
+            family=classifier.get("family"),
+            n_ids=classifier.get("n_ids"),
         )
 
     total_time = time.time() - start_time

@@ -448,7 +448,6 @@ def _iter_bgr_frames(video_path: str) -> Generator[np.ndarray, None, None]:
                 yield frame
         finally:
             cap.release()
-        return
 
     byte_size = width * height * 3 // 2
     try:

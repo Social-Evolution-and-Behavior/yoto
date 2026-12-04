@@ -14,6 +14,7 @@ except PackageNotFoundError:
 
 from yoto.detection import run_detection_simple, run_detection_fast
 from yoto.cleaning import clean_tracking_data, clean_video
+from yoto.cleaning_default import clean_tracking_data_default
 from yoto.video import render_overlay_video
 from yoto.io import load_corners, load_data
 
@@ -22,6 +23,7 @@ __all__ = [
     "run_detection_simple",
     "run_detection_fast",
     "clean_tracking_data",
+    "clean_tracking_data_default",
     "clean_video",
     "render_overlay_video",
     "load_data",

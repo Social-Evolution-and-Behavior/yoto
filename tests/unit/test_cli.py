@@ -546,3 +546,256 @@ class TestParallelCropManifestRebuild:
             "2",
         ]
         assert self._run(argv) == []
+
+
+def _train_classifier_args(*argv: str):
+    import argparse
+
+    from yoto import cli
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    cli._add_train_parser(sub)
+    return parser.parse_args(["train", "train-classifier", *argv])
+
+
+def test_train_classifier_defaults() -> None:
+    a = _train_classifier_args("/rec")
+    assert a.stages == "pool,train,calibrate"
+    assert a.epochs == 40 and a.seeds == "101" and a.arch == "stn-bitcnn"
+    assert a.pool_size == 900_000 and a.negative_frac == 0.08
+    assert a.overwrite is False and a.reference_clean is None
+
+
+def test_train_classifier_rejects_an_unknown_stage(capsys) -> None:
+    from yoto import cli
+
+    a = _train_classifier_args("/rec", "--stages", "pool,fit")
+    with pytest.raises(SystemExit):
+        cli._run_train_classifier(a)
+    assert "unknown stage" in capsys.readouterr().out
+
+
+def test_train_stage_alone_without_a_pool_says_what_to_run(tmp_path, capsys) -> None:
+    from yoto import cli
+
+    a = _train_classifier_args(
+        str(tmp_path),
+        "--stages",
+        "train",
+        "--out-dir",
+        str(tmp_path / "o"),
+        "--device",
+        "cpu",
+    )
+    with pytest.raises(SystemExit):
+        cli._run_train_classifier(a)
+    assert "run with --stages pool" in capsys.readouterr().out
+
+
+def test_calibrate_needs_a_dataname(tmp_path, capsys) -> None:
+    from yoto import cli
+
+    a = _train_classifier_args(
+        str(tmp_path), "--stages", "calibrate", "--out-dir", str(tmp_path / "o")
+    )
+    with pytest.raises(SystemExit):
+        cli._run_train_classifier(a)
+    assert "--dataname" in capsys.readouterr().out
+
+
+def test_train_classifier_turns_on_progress_logging(monkeypatch) -> None:
+    from yoto import cli
+
+    called: list[bool] = []
+    monkeypatch.setattr(
+        cli, "_configure_logging", lambda debug=False: called.append(debug)
+    )
+    a = _train_classifier_args("/rec", "--stages", "fit")
+    with pytest.raises(SystemExit):
+        cli._run_train_classifier(a)
+    assert called == [False]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["detect"],
+        ["clean"],
+        ["render"],
+        ["train"],
+        *[
+            ["train", t]
+            for t in (
+                "build-testset",
+                "subsample-testset",
+                "optimize-preset",
+                "compare-presets",
+                "build-yolo-dataset",
+                "build-crop-dataset",
+                "train-classifier",
+            )
+        ],
+    ],
+)
+def test_every_help_page_renders(monkeypatch, capsys, argv) -> None:
+    # argparse %-formats help text, so a bare "%" (as in "12% of") crashes
+    # --help instead of printing it.
+    from yoto import cli
+
+    monkeypatch.setattr("sys.argv", ["yoto", *argv, "--help"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    assert "usage:" in capsys.readouterr().out
+
+
+def _clean_args(*argv: str):
+    import argparse
+
+    from yoto import cli
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    cli._add_clean_parser(sub)
+    return parser.parse_args(["clean", "/x.pkl", *argv])
+
+
+def test_clean_mode_defaults_to_default() -> None:
+    a = _clean_args()
+    assert a.clean_mode == "default"
+    assert a.use_classifier is True
+    assert a.clf_long_gaps is None
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        ([], []),
+        (["--tag-size-multiplier", "10"], ["--tag-size-multiplier"]),
+        (["--clf-verify", "True"], ["--clf-verify"]),
+        (["--clean-mode", "prototype", "--tag-size-multiplier", "10"], []),
+        (["--clean-mode", "prototype", "--clf-verify", "True"], []),
+        (["--clean-mode", "legacy", "--tag-size-multiplier", "10"], []),
+        (["--clean-mode", "legacy", "--clf-long-gaps", "True"], ["--clf-long-gaps"]),
+        (["--clf-long-gaps", "False"], []),
+    ],
+)
+def test_clean_mode_conflicts(argv, expected) -> None:
+    from yoto import cli
+
+    assert cli._clean_mode_conflicts(_clean_args(*argv)) == expected
+
+
+def test_clean_refuses_a_flag_its_mode_ignores(capsys) -> None:
+    from yoto import cli
+
+    with pytest.raises(SystemExit):
+        cli._run_clean(_clean_args("--tag-size-multiplier", "10"))
+    out = capsys.readouterr().out
+    assert "--clean-mode default does not use --tag-size-multiplier" in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        ([], 10),
+        (["--clean-mode", "prototype"], 5),
+        (["--clean-mode", "legacy"], 5),
+        (["--interp-limit", "7"], 7),
+        (["--clean-mode", "legacy", "--interp-limit", "7"], 7),
+    ],
+)
+def test_interp_limit_default_depends_on_the_mode(
+    tmp_path, monkeypatch, argv, expected
+) -> None:
+    from yoto import cli
+
+    seen = {}
+
+    def fake(**kw):
+        seen.update(kw)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(cli, "_clean_one_pickle", fake)
+    pkl = tmp_path / "000000_x.pkl"
+    pkl.write_bytes(b"")
+    args = _clean_args(*argv)
+    args.input_pkl = str(pkl)
+    with pytest.raises(RuntimeError):
+        cli._run_clean(args)
+    assert seen["interp_limit"] == expected
+
+
+def _write_recording(tmp_path):
+    """A raw pickle and its _yolo sidecar: one tag walking right, a 10-frame
+    gap covered by undecoded YOLO boxes."""
+    import pandas as pd
+
+    rows, boxes = [], []
+    for f in range(200):
+        x, y = 100.0 + 2.0 * f, 300.0
+        if 50 <= f < 60:
+            boxes.append(
+                {
+                    "frame": f,
+                    "center_x": x,
+                    "center_y": y,
+                    "decoded": False,
+                    "tag_id": -1,
+                }
+            )
+            continue
+        h = 5.0
+        rows.append(
+            {
+                "frame": f,
+                "tag_id": 7,
+                "center_x": x,
+                "center_y": y,
+                "c0x": x - h,
+                "c0y": y + h,
+                "c1x": x + h,
+                "c1y": y + h,
+                "c2x": x + h,
+                "c2y": y - h,
+                "c3x": x - h,
+                "c3y": y - h,
+            }
+        )
+        boxes.append(
+            {"frame": f, "center_x": x, "center_y": y, "decoded": True, "tag_id": 7}
+        )
+    raw_dir = tmp_path / "rec" / "tracking" / "raw_data"
+    raw_dir.mkdir(parents=True)
+    raw = raw_dir / "000000_t.pkl.zst"
+    pd.DataFrame(rows).set_index("frame").to_pickle(raw)
+    pd.DataFrame(boxes).set_index("frame").to_pickle(raw_dir / "000000_t_yolo.pkl.zst")
+    return raw
+
+
+@pytest.mark.parametrize("mode", ["default", "prototype", "legacy"])
+def test_clean_one_pickle_runs_every_mode(tmp_path, mode, capsys) -> None:
+    import pandas as pd
+
+    from yoto import cli
+
+    raw = _write_recording(tmp_path)
+    out = tmp_path / f"out_{mode}.pkl.zst"
+    path, err = cli._clean_one_pickle(
+        pkl_path=str(raw),
+        output_path=str(out),
+        min_detections=None,
+        min_detection_frac=0.005,
+        nb_tags=None,
+        interp_limit=5,
+        max_jump=100.0,
+        clean_mode=mode,
+    )
+    assert err is None, err
+    cleaned = pd.read_pickle(out)
+    assert cleaned.attrs["yoto_clean_mode"] == mode
+    assert (cleaned[(7, "ass_type")].loc[50:59] == 3).all()  # YOLO-filled
+    assert f"clean mode: {mode}" in capsys.readouterr().out
+    if mode == "default":
+        assert (7, "heading") in cleaned.columns

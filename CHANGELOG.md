@@ -1,5 +1,80 @@
 # Changelog
 
+## v1.2.0 — 2026-12-04
+
+A tag classifier that reads the tags AprilTag cannot, and a reworked clean
+built to use it.
+
+### Added
+
+- **`detect --tag-classifier MODEL.PT` — a second tag reader.** A CNN reads
+  every YOLO box on the GPU, alongside the AprilTag pass, frame by frame.
+  Its answer per box goes into the `_yolo` sidecar (`clf_tag_id`,
+  `clf_confidence`, `clf_tag_prob`, `clf_tag_logit`, `clf_bit_margin`) and
+  its raw bit logits into a new `<stem>_clf_logits.npz` sidecar. Nothing is
+  substituted at detect time: the main pickle stays AprilTag-only, and
+  `clean` decides what to trust. `--tag-classifier-tta` averages over four
+  rotations; `--allowed-ids` restricts the codebook to the ids printed for
+  the colony. Fast pipeline only. See
+  [the detection guide](guides/detection.md#key-flags).
+- **`yoto train train-classifier` — train the classifier on your own
+  recordings.** Three stages: a synthetic pool built from a testset's
+  decoded tags, training (one model per `--seeds`), and calibration of the
+  confidence threshold at 99% precision on one video. The result,
+  `tag_classifier.pt`, carries its threshold (`threshold_99`), the ids it
+  had real crops for, and its full provenance. No model is bundled; pass
+  the checkpoint's path to `detect`. See
+  [the training guide](guides/training.md#training-the-tag-classifier).
+- **`yoto clean --clean-mode default|prototype|legacy`.** Three cleans live
+  side by side, and every clean pickle records which one made it
+  (`yoto_clean_mode`). `legacy` is the v1.1.0 clean, frozen, for
+  reproducing earlier output. `prototype` is the classic chain matcher,
+  with the classifier's tracklet registry under `--clf-verify True` and the
+  long-gap stage under `--clf-long-gaps True`. A flag the chosen mode does
+  not use is refused rather than ignored. See
+  [the cleaning guide](guides/cleaning.md#clean-modes).
+- **`--nb-tags N`** gives `clean` the number of tags in the colony: the
+  summary reports ids found against it, names the ids just below the
+  detection floor, and (with the classifier) lets the clean look for the
+  missing ones.
+- **Body heading.** Default mode writes `heading` (toward the ant's head,
+  whatever way the tag was glued) and `heading_src` columns per tag.
+
+### Changed
+
+- **`yoto clean` runs the new default clean.** Every threshold is in tag
+  sides, so a different camera distance needs no new settings, and fast
+  ants (a raid) and still ants (a packed nest) are handled by the same
+  settings, with no `--tag-size-multiplier` to choose:
+  - *Motion fill:* each tag is tracked with a position and a velocity, and
+    the search for its next YOLO box is centred on where the ant should be
+    now, reaching further ahead of the ant than beside it. The velocity is
+    trusted once it has predicted the ant's moves, so a running ant stays
+    followed through a decode and an ant wobbling on the spot does not
+    drift. Forward and backward passes are merged conservatively.
+  - *Speed checks judged against the ant itself:* misreads, classifier
+    reads and the finished tracks are checked against a speed bound that
+    also allows 1.5x the ant's own recent speed, so a sprinting ant is
+    kept while a teleport is still cut. A read (decode or confident
+    classifier read) is never trimmed by a speed check.
+  - *Look-alike spots:* a fixed spot holding a YOLO box in at least 25% of
+    the frames, where no tag is ever decoded, is set aside instead of
+    being filled as an ant.
+  - *With the classifier:* confident reads start fills inside long gaps, a
+    box read as another tag is never given to this one, ids below the
+    detection floor that the classifier reads as one coherent animal are
+    admitted, and with `--nb-tags` a tag that is never read can be tracked
+    under a placeholder id (10000 upwards).
+
+  Use `--clean-mode legacy` to get v1.1.0 output.
+- **Detection floor relative to the recording.** A tag id is kept when it
+  is decoded in at least 0.5% of the frames (`--min-detection-frac`),
+  instead of a fixed 100 detections; `--min-detections` still sets an
+  absolute floor. Legacy mode keeps 100.
+- **Short gaps up to 10 frames** are interpolated in default mode
+  (`--interp-limit`, 5 in prototype and legacy), unless crossing the gap
+  would be too fast for the ant or the line passes over another tag.
+
 ## v1.1.0 — 2026-11-03
 
 ### Added

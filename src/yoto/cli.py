@@ -21,11 +21,36 @@ from typing import Any, Callable
 import pandas as pd
 
 from yoto.constants import (
+    CLF_CALIB_PRECISION,
+    CLF_TRAIN_ARCH,
+    CLF_TRAIN_BATCH,
+    CLF_TRAIN_EPOCHS,
+    CLF_TRAIN_LR,
+    CLF_TRAIN_NEGATIVE_FRAC,
+    CLF_TRAIN_POOL_SIZE,
+    CLF_TRAIN_SEEDS,
     DEFAULT_ANT_SIZE_MM,
     DEFAULT_CROP_BRIDGE_FRACTION,
+    DEFAULT_INTERPOLATION_LIMIT,
     DEFAULT_MIN_SEGMENT_FRAMES,
+    DEFAULT_MODE_INTERPOLATION_LIMIT,
     DEFAULT_WEIGHTS,
     IMAGE_EXTENSIONS,
+    INTERP_SPEED_SIDES,
+    YOLO_DATASET_PORT,
+    DEFAULT_CLF_MAX_ROUNDS,
+    CLF_LONG_GAPS_SEED_MIN_READS,
+    DEFAULT_CLF_ADMIT_IDS,
+    DEFAULT_CLF_FIND_UNREADABLE,
+    DEFAULT_CLF_LONG_GAPS,
+    DEFAULT_CLF_SEED_MIN_READS,
+    DEFAULT_CLF_MIN_MARGIN,
+    DEFAULT_CLF_VERIFY,
+    DEFAULT_CLF_VERIFY_MAX_HAMMING,
+    DEFAULT_CLF_VERIFY_MIN_RUN,
+    DEFAULT_CLF_VERIFY_MIN_SUPPORT,
+    DEFAULT_CLF_VERIFY_WINDOW,
+    MIN_DETECTION_FRAC,
     PICKLE_EXT,
     TESTSET_SUBDIR,
     TRACKING_DIR,
@@ -167,9 +192,10 @@ def _parse_id_list(
     """Parse a space- or comma-separated list of tag IDs.
 
     argparse hands us ``nargs="+"`` tokens; each token may itself be a
-    comma-separated group (``"42,87"``).  Flatten, split, strip, and
-    convert to ``int``.  Empty input returns ``[]``.  ``flag_name`` is
-    used only in error messages so the right flag gets the blame.
+    comma-separated group (``"42,87"``) or an inclusive range
+    (``"0-47"``).  Flatten, split, strip, and convert to ``int``.  Empty
+    input returns ``[]``.  ``flag_name`` is used only in error messages so
+    the right flag gets the blame.
     """
     if not tokens:
         return []
@@ -180,10 +206,19 @@ def _parse_id_list(
             if not part:
                 continue
             try:
-                ids.append(int(part))
+                if "-" in part[1:]:
+                    lo_s, hi_s = part.rsplit("-", 1)
+                    lo, hi = int(lo_s), int(hi_s)
+                    if hi < lo:
+                        raise argparse.ArgumentTypeError(
+                            f"{flag_name}: range {part!r} runs backwards"
+                        )
+                    ids.extend(range(lo, hi + 1))
+                else:
+                    ids.append(int(part))
             except ValueError as exc:
                 raise argparse.ArgumentTypeError(
-                    f"{flag_name}: expected integer IDs, got {part!r}"
+                    f"{flag_name}: expected integer IDs or A-B ranges, " f"got {part!r}"
                 ) from exc
     return ids
 
@@ -596,6 +631,47 @@ def _add_detect_parser(subparsers: argparse._SubParsersAction) -> None:
         "input.",
     )
     p.add_argument(
+        "--tag-classifier",
+        default=None,
+        metavar="MODEL.PT",
+        help="Optional backup tag reader. Runs a trained CNN on the GPU over "
+        "every YOLO box, in parallel with the AprilTag pass, and records its "
+        "answer for each box in the _yolo sidecar plus a dense int8 logit "
+        "sidecar. Nothing is thresholded or substituted here: the main pickle "
+        "stays AprilTag-only and `clean` decides what to trust. Requires "
+        "--use-nvdec True.",
+    )
+    p.add_argument(
+        "--tag-classifier-tta",
+        type=_str_to_bool,
+        default=None,
+        metavar="True|False",
+        help="Average the classifier over four rotations of each crop. "
+        "Defaults to whatever the checkpoint was evaluated with, because its "
+        "confidence threshold is calibrated under that setting; pass True or "
+        "False to override. Costs ~12%% of detect throughput.",
+    )
+    p.add_argument(
+        "--allowed-ids",
+        nargs="+",
+        default=None,
+        metavar="IDS",
+        help="Comma-separated tag ids actually printed for this colony (or "
+        "'A-B' ranges). Restricts the classifier's codebook, which removes by "
+        "construction any answer naming a tag that cannot be present. "
+        "Default: every id the family defines.",
+    )
+    p.add_argument(
+        "--no-apriltag",
+        type=_str_to_bool,
+        default=False,
+        metavar="True|False",
+        help="TEMPORARY/diagnostic: skip the AprilTag decoder entirely and run "
+        "YOLO (plus the classifier, if given) only. The main pickle comes out "
+        "EMPTY, so this is for measuring and comparing the two readers, not "
+        "for producing tracking data. Requires --use-nvdec True.",
+    )
+    p.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug profiling output",
@@ -623,6 +699,10 @@ def _run_single_video(
     silence_ids: list[int] | None = None,
     no_yolo: bool = False,
     no_enhance: bool = False,
+    tag_classifier: str | None = None,
+    tag_classifier_tta: bool | None = None,
+    allowed_ids: list[int] | None = None,
+    no_apriltag: bool = False,
 ) -> tuple[str, str | None]:
     """Run detection on one video. Returns ``(vpath, None)`` on success,
     or ``(vpath, traceback_text)`` on failure."""
@@ -696,6 +776,10 @@ def _run_single_video(
                 max_tag_id=max_tag_id,
                 silence_ids=silence_ids,
                 no_enhance=no_enhance,
+                tag_classifier=tag_classifier,
+                tag_classifier_tta=tag_classifier_tta,
+                allowed_ids=allowed_ids,
+                no_apriltag=no_apriltag,
             )
         else:
             from yoto.detection import run_detection_simple
@@ -1118,6 +1202,15 @@ def _run_detect(args: argparse.Namespace) -> None:
     """Execute the detect sub-command."""
     _configure_logging(args.debug)
     args.dataname = _normalize_dataname(args.dataname)
+    if args.no_apriltag and (not args.use_nvdec or args.no_yolo):
+        bad = "--use-nvdec False" if not args.use_nvdec else "--no-yolo"
+        raise SystemExit(f"--no-apriltag is not supported with {bad}")
+    if args.tag_classifier and (not args.use_nvdec or args.no_yolo):
+        # The classifier crops from the decoder's GPU-resident Y plane, which
+        # only the NVDEC path has, and it classifies YOLO boxes, so there is
+        # nothing to run it on without them.
+        p = "--use-nvdec False" if not args.use_nvdec else "--no-yolo"
+        raise SystemExit(f"--tag-classifier is not supported with {p}")
     if not args.tag_offset_filter:
         args.max_tag_offset_ratio = float("inf")
 
@@ -1238,6 +1331,10 @@ def _run_detect(args: argparse.Namespace) -> None:
                 silence_ids=_parse_id_list(args.silence_ids, "--silence-ids"),
                 no_yolo=args.no_yolo,
                 no_enhance=args.no_enhance,
+                tag_classifier=args.tag_classifier,
+                tag_classifier_tta=args.tag_classifier_tta,
+                allowed_ids=_parse_id_list(args.allowed_ids, "--allowed-ids") or None,
+                no_apriltag=args.no_apriltag,
             )
             if result[1] is not None:
                 logging.getLogger(__name__).error(
@@ -1311,16 +1408,65 @@ def _add_clean_parser(subparsers: argparse._SubParsersAction) -> None:
         "Only valid when input_pkl is a single file.",
     )
     p.add_argument(
+        "--nb-tags",
+        type=int,
+        default=None,
+        metavar="N",
+        help="How many tags the recording actually contains (e.g. 40). "
+        "Changes no filtering: it reports the kept-ID count and the "
+        "per-frame occupancy against a known total, names the IDs that "
+        "fell just below the detection floor, and makes the shortfall "
+        "explicit instead of silent.",
+    )
+    from yoto.constants import CLEAN_MODES, DEFAULT_CLEAN_MODE
+
+    p.add_argument(
+        "--clean-mode",
+        choices=list(CLEAN_MODES),
+        default=DEFAULT_CLEAN_MODE,
+        help="Which clean to run (default: %(default)s).  'default': motion "
+        "fill (each tag's speed and direction predict where to look, so fast "
+        "and still ants are both tracked without a --tag-size-multiplier "
+        "trade-off), misread and speed checks, a body-heading column, and the "
+        "tag classifier when its _clf_logits.npz sidecar exists.  "
+        "'prototype': the classic chain matcher, with the tracklet registry "
+        "under --clf-verify.  'legacy': the v1.1.0 clean, frozen.",
+    )
+    p.add_argument(
+        "--use-classifier",
+        type=_str_to_bool,
+        default=True,
+        metavar="BOOL",
+        help="Default mode: use the tag classifier's _clf_logits.npz sidecar "
+        "when it exists -- confident reads start fills inside long gaps and "
+        "forbid boxes read as another tag (default: True; without the sidecar "
+        "the clean runs on positions alone).",
+    )
+    p.add_argument(
         "--min-detections",
         type=int,
-        default=100,
-        help="Minimum detections to keep a tag ID (default: 100)",
+        default=None,
+        help="Absolute override: minimum detections to keep a tag ID. "
+        "Default is derived from --min-detection-frac.",
+    )
+    p.add_argument(
+        "--min-detection-frac",
+        type=float,
+        default=MIN_DETECTION_FRAC,
+        # argparse runs help text through %-formatting, so a literal
+        # percent sign has to be doubled or --help raises TypeError.
+        help="Minimum share of the recording a tag must be seen in to be "
+        f"kept (default: {MIN_DETECTION_FRAC:g} = "
+        f"{MIN_DETECTION_FRAC * 100:g}%% of the frames)",
     )
     p.add_argument(
         "--interp-limit",
         type=int,
-        default=5,
-        help="Max gap length for interpolation (default: 5)",
+        default=None,
+        help="Longest gap (frames) closed by interpolation.  Default: "
+        f"{DEFAULT_MODE_INTERPOLATION_LIMIT} in default mode (gaps an ant "
+        f"would cross faster than {INTERP_SPEED_SIDES:g} tag sides/frame stay "
+        f"open), {DEFAULT_INTERPOLATION_LIMIT} in prototype and legacy",
     )
     p.add_argument(
         "--max-jump",
@@ -1394,6 +1540,15 @@ def _add_clean_parser(subparsers: argparse._SubParsersAction) -> None:
         "has truly left.",
     )
     from yoto.constants import (
+        DEFAULT_CLF_MAX_ROUNDS as _CLF_MAX_ROUNDS_DEFAULT,
+        CLF_LONG_GAPS_SEED_MIN_READS as _CLF_LONG_GAPS_SEED,
+        DEFAULT_CLF_LONG_GAPS as _CLF_LONG_GAPS_DEFAULT,
+        DEFAULT_CLF_MIN_MARGIN as _CLF_MIN_MARGIN_DEFAULT,
+        DEFAULT_CLF_VERIFY as _CLF_VERIFY_DEFAULT,
+        DEFAULT_CLF_VERIFY_MAX_HAMMING as _CLF_MAX_HAMMING_DEFAULT,
+        DEFAULT_CLF_VERIFY_MIN_RUN as _CLF_MIN_RUN_DEFAULT,
+        DEFAULT_CLF_VERIFY_MIN_SUPPORT as _CLF_MIN_SUPPORT_DEFAULT,
+        DEFAULT_CLF_VERIFY_WINDOW as _CLF_WINDOW_DEFAULT,
         DEFAULT_FINAL_JUMP_PASS as _FINAL_JUMP_PASS_DEFAULT,
         DEFAULT_MIN_GAP_RECOVERY_FRAMES as _MIN_GAP_RECOVERY_FRAMES_DEFAULT,
         DEFAULT_RECHAIN_AFFECTED_ONLY as _RECHAIN_AFFECTED_ONLY_DEFAULT,
@@ -1409,6 +1564,119 @@ def _add_clean_parser(subparsers: argparse._SubParsersAction) -> None:
         f"to only those whose YOLO fills were pruned in step 6b "
         f"(default: {_RECHAIN_AFFECTED_ONLY_DEFAULT}). False (default) "
         f"lets every tag compete for the freed YOLO boxes.",
+    )
+    p.add_argument(
+        "--clf-verify",
+        type=_str_to_bool,
+        default=_CLF_VERIFY_DEFAULT,
+        metavar="BOOL",
+        help=f"Fill gaps through the tracklet registry instead of the "
+        f"legacy fill: every chain of YOLO boxes is read by the tag "
+        f"classifier, cut where its identity or its trajectory breaks, and "
+        f"placed so that no box or animal carries two ids and nothing moves "
+        f"faster than an ant.  Pieces may be handed to the tag they read "
+        f"as, or dropped.  Needs the _clf_logits.npz sidecar written by "
+        f"`detect --tag-classifier`; without it the legacy fill runs "
+        f"unchanged (default: {_CLF_VERIFY_DEFAULT}).",
+    )
+    p.add_argument(
+        "--clf-verify-min-run",
+        type=int,
+        default=_CLF_MIN_RUN_DEFAULT,
+        metavar="N",
+        help=f"Shortest tracklet --clf-verify will read, in frames.  A "
+        f"shorter one gets no verdict and is kept only where it joins its "
+        f"tag's verified track (default: {_CLF_MIN_RUN_DEFAULT}).",
+    )
+    p.add_argument(
+        "--clf-verify-max-hamming",
+        type=int,
+        default=_CLF_MAX_HAMMING_DEFAULT,
+        metavar="N",
+        help=f"Largest bit disagreement that still counts as agreement.  "
+        f"Bounded by the codebook: tag36ARTag's codewords are 12 apart, "
+        f"but only 10 across rotations, so 4 is the largest radius that "
+        f"cannot reach two codewords at once "
+        f"(default: {_CLF_MAX_HAMMING_DEFAULT}).",
+    )
+    p.add_argument(
+        "--clf-verify-min-support",
+        type=int,
+        default=_CLF_MIN_SUPPORT_DEFAULT,
+        metavar="N",
+        help=f"Fewest legible boxes a tracklet needs before its verdict is "
+        f"acted on (default: {_CLF_MIN_SUPPORT_DEFAULT}).",
+    )
+    p.add_argument(
+        "--clf-min-margin",
+        type=float,
+        default=_CLF_MIN_MARGIN_DEFAULT,
+        metavar="M",
+        help=f"Bit-margin floor a frame must clear to contribute to an "
+        f"identity read.  The gate is legibility, not presence: a tag only "
+        f"reads when it faces the camera, and 98.8%% of AprilTag-decodable "
+        f"boxes clear 2.0 against 0.9%% of the rest "
+        f"(default: {_CLF_MIN_MARGIN_DEFAULT:g}).",
+    )
+    p.add_argument(
+        "--clf-verify-window",
+        type=int,
+        default=_CLF_WINDOW_DEFAULT,
+        metavar="N",
+        help=f"Legible frames pooled per rolling window when reading a "
+        f"tracklet.  Smaller localises a switch more tightly; larger "
+        f"outvotes more bad reads "
+        f"(default: {_CLF_WINDOW_DEFAULT}).",
+    )
+    p.add_argument(
+        "--clf-max-rounds",
+        type=int,
+        default=_CLF_MAX_ROUNDS_DEFAULT,
+        metavar="N",
+        help=f"Rounds of read / cut / place / re-chain before --clf-verify "
+        f"stops.  Each round only re-chains into holes the last one opened "
+        f"(default: {_CLF_MAX_ROUNDS_DEFAULT}).",
+    )
+    p.add_argument(
+        "--clf-long-gaps",
+        type=_str_to_bool,
+        default=None,
+        metavar="BOOL",
+        help="Default mode (on unless set False, needs the classifier "
+        "sidecar): admit ids decoded too rarely but read as one animal, and, "
+        "with --nb-tags and ids still missing, track a tag whose code never "
+        "reads under a placeholder id (10000 upward).  "
+        "Prototype mode, with --clf-verify: the long-gap stage, for ids the decodes "
+        "alone leave missing.  Turns on --clf-seed-min-reads "
+        f"{_CLF_LONG_GAPS_SEED} (chains grown from classifier reads inside "
+        "long gaps) and --clf-admit-ids (ids decoded too rarely but read as "
+        "one animal), then, with --nb-tags and ids still missing, the "
+        "unreadable-tag search: a tag YOLO and the classifier see whose code "
+        "never reads is tracked under a placeholder id (10000 upward).  "
+        "The two flags below override their part "
+        f"(prototype default: {_CLF_LONG_GAPS_DEFAULT}).",
+    )
+    p.add_argument(
+        "--clf-seed-min-reads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --clf-verify: after the decode-seeded rounds, start chains "
+        "from free YOLO boxes the classifier legibly reads as a tag missing "
+        "at that frame -- this recovers tracking inside long gaps.  Such a "
+        "tracklet needs N legible reads for a verdict; 0 turns seeding off "
+        f"(default: {_CLF_LONG_GAPS_SEED} with --clf-long-gaps, else 0).",
+    )
+    p.add_argument(
+        "--clf-admit-ids",
+        type=_str_to_bool,
+        default=None,
+        metavar="BOOL",
+        help="With --clf-verify: keep a tag decoded too rarely to pass the "
+        "detection floor when the classifier reads it as one coherent "
+        "animal (at least one decode, many legible reads, never in two "
+        "places, never too fast).  With --nb-tags, at most the missing "
+        "number are admitted (default: --clf-long-gaps).",
     )
     p.add_argument(
         "--recover-long-gaps",
@@ -1491,10 +1759,234 @@ def _write_csv(df: pd.DataFrame, path: str) -> None:
     flat.to_csv(path, index=False)
 
 
+def _clean_mode_conflicts(args: argparse.Namespace) -> list[str]:
+    """Flags set to a non-default value that the chosen --clean-mode ignores."""
+    from yoto.constants import (
+        DEFAULT_MAX_CONSECUTIVE_MISSES,
+        DEFAULT_MAX_JUMP_DISTANCE,
+        DEFAULT_TAG_SIZE_MULTIPLIER,
+        DEFAULT_YOLO_FILL_LIMIT,
+    )
+
+    clf_only = [
+        ("--clf-verify", bool(args.clf_verify)),
+        ("--clf-seed-min-reads", args.clf_seed_min_reads is not None),
+        ("--clf-admit-ids", args.clf_admit_ids is not None),
+    ]
+    if args.clean_mode == "default":
+        checks = clf_only + [
+            (
+                "--tag-size-multiplier",
+                args.tag_size_multiplier != DEFAULT_TAG_SIZE_MULTIPLIER,
+            ),
+            (
+                "--max-consecutive-misses",
+                args.max_consecutive_misses != DEFAULT_MAX_CONSECUTIVE_MISSES,
+            ),
+            ("--yolo-fill-limit", args.yolo_fill_limit != DEFAULT_YOLO_FILL_LIMIT),
+            ("--max-jump", args.max_jump != DEFAULT_MAX_JUMP_DISTANCE),
+            ("--rechain-affected-only", bool(args.rechain_affected_only)),
+            ("--recover-long-gaps", bool(args.recover_long_gaps)),
+            ("--final-jump-pass", bool(args.final_jump_pass)),
+            ("--debug-snapshots", bool(args.debug_snapshots)),
+        ]
+    elif args.clean_mode == "legacy":
+        checks = clf_only + [("--clf-long-gaps", args.clf_long_gaps is not None)]
+    else:
+        checks = []
+    return [flag for flag, is_set in checks if is_set]
+
+
+def _print_scale(cleaned: pd.DataFrame) -> None:
+    _n = cleaned.attrs.get("yoto_scale_sample_count", 0)
+    if _n:
+        print(
+            f"  scale: {cleaned.attrs.get('yoto_mm_per_px', float('nan')):.5f}"
+            f" mm/px (median tag side "
+            f"{cleaned.attrs.get('yoto_median_tag_side_px', float('nan')):.2f} px,"
+            f" n={_n})"
+        )
+
+
+def _clean_one_legacy(
+    pkl_path: str,
+    frame_data: pd.DataFrame,
+    output_path: str,
+    undecoded_df: pd.DataFrame | None,
+    min_detections: int | None,
+    interp_limit: int,
+    max_jump: float,
+    yolo_fill_limit: int,
+    tag_size_multiplier: float,
+    max_consecutive_misses: int,
+    rechain_affected_only: bool,
+    recover_long_gaps: bool,
+    min_gap_recovery_frames: int,
+    final_jump_pass: bool,
+    tag_size_mm: float,
+    debug_snapshot_dir: str | None,
+    write_csv: bool,
+    raw_csv: str | None,
+) -> tuple[str, str | None]:
+    """--clean-mode legacy: the frozen v1.1.0 clean."""
+    from yoto.cleaning_legacy import MIN_DETECTIONS_PER_ID
+    from yoto.cleaning_legacy import clean_tracking_data as legacy_clean
+
+    floor = MIN_DETECTIONS_PER_ID if min_detections is None else min_detections
+    cleaned, id_list, m = legacy_clean(
+        frame_data,
+        min_detections=floor,
+        interpolation_limit=interp_limit,
+        max_jump_distance=max_jump,
+        undecoded_df=undecoded_df,
+        yolo_fill_limit=yolo_fill_limit,
+        tag_size_multiplier=tag_size_multiplier,
+        max_consecutive_misses=max_consecutive_misses,
+        rechain_affected_only=rechain_affected_only,
+        recover_long_gaps=recover_long_gaps,
+        min_gap_recovery_frames=min_gap_recovery_frames,
+        final_jump_pass=final_jump_pass,
+        tag_size_mm=tag_size_mm,
+        debug_snapshot_dir=debug_snapshot_dir,
+    )
+    cleaned.attrs["yoto_clean_mode"] = "legacy"
+    cleaned.to_pickle(output_path)
+    print(f"Cleaned: {output_path}")
+    print("  clean mode: legacy (v1.1.0, frozen)")
+    _print_scale(cleaned)
+    if write_csv:
+        clean_csv = strip_pickle_ext(output_path) + ".csv"
+        _write_csv(cleaned, clean_csv)
+        print(f"  CSV:   {raw_csv}")
+        print(f"  CSV:   {clean_csv}")
+    n = int(m["total_samples"])
+    print(f"  ids: {len(id_list)} kept (>= {floor} detections)")
+    print(
+        f"  raw: {m['total_detections']}/{n}"
+        f" ({100 * m['total_detections'] / max(n, 1):.1f}%)"
+        f"  ->  final: {m['final_count']}/{n}"
+        f" ({100 * m['final_count'] / max(n, 1):.1f}%)"
+    )
+    print(
+        f"    errors={m['original_bad_count']} ({m['error_pct']:.2f}%)"
+        f" | interp={m['filled_count']}"
+        f" | yolo={m['yolo_inferred_count']}/{m['total_gaps']} gaps"
+        f" ({m['yolo_inferred_pct_of_gaps']:.1f}%)"
+        f" | pruned={m['yolo_pruned_count']}"
+        f" | rechained={m['yolo_rechained_count']}"
+    )
+    return (pkl_path, None)
+
+
+def _clean_one_default(
+    pkl_path: str,
+    frame_data: pd.DataFrame,
+    output_path: str,
+    undecoded_df: pd.DataFrame | None,
+    clf_logits: Any,
+    clf_codebook: Any,
+    min_detections: int | None,
+    min_detection_frac: float,
+    nb_tags: int | None,
+    interp_limit: int,
+    clf_min_margin: float,
+    clf_long_gaps: bool,
+    tag_size_mm: float,
+    write_csv: bool,
+    raw_csv: str | None,
+) -> tuple[str, str | None]:
+    """--clean-mode default: :mod:`yoto.cleaning_default`."""
+    from yoto.cleaning import coverage_line
+    from yoto.cleaning_default import (
+        classifier_confidence,
+        clean_tracking_data_default,
+    )
+
+    confident = None
+    source = ""
+    if clf_logits is not None and undecoded_df is not None:
+        confident, source = classifier_confidence(pkl_path)
+    cleaned, _ids, m = clean_tracking_data_default(
+        frame_data,
+        min_detections=min_detections,
+        min_detection_frac=min_detection_frac,
+        nb_tags=nb_tags,
+        interpolation_limit=interp_limit,
+        undecoded_df=undecoded_df,
+        clf_logits=clf_logits,
+        clf_codebook=clf_codebook,
+        clf_confident=confident,
+        clf_min_margin=clf_min_margin,
+        clf_long_gaps=clf_long_gaps,
+        tag_size_mm=tag_size_mm,
+    )
+    cleaned.to_pickle(output_path)
+    print(f"Cleaned: {output_path}")
+    if confident is not None:
+        clf_txt = (
+            f"classifier on (confident >= {confident:.4f}, from "
+            f"{os.path.basename(source)}), long gaps "
+            + ("on" if cleaned.attrs.get("yoto_clf_long_gaps") else "off")
+        )
+    else:
+        clf_txt = (
+            "classifier off (no _clf_logits.npz sidecar or --use-classifier False)"
+        )
+    print(f"  clean mode: default -- {clf_txt}")
+    _print_scale(cleaned)
+    if write_csv:
+        clean_csv = strip_pickle_ext(output_path) + ".csv"
+        _write_csv(cleaned, clean_csv)
+        print(f"  CSV:   {raw_csv}")
+        print(f"  CSV:   {clean_csv}")
+    nb = int(m["nb_tags"])
+    adm = cleaned.attrs.get("yoto_clf_admitted_ids") or []
+    unread = cleaned.attrs.get("yoto_clf_unreadable_tracks") or []
+
+    def _of(k: int) -> str:
+        return f"{k}/{nb}" if nb else f"{k}"
+
+    n1 = int(m["n_decoded_ids"])
+    print(f"  [1] ids from decodes: {_of(n1)} (>= {m['min_detections']} detections)")
+    if adm:
+        shown = ", ".join(
+            f"tag {a['tag_id']} ({a['decodes']} decodes, {a['reads']} reads)"
+            for a in adm
+        )
+        print(f"  [2] admitted on classifier reads: {shown}")
+    for u in unread:
+        print(
+            f"  [3] unreadable tag: id {u['tag_id']} -- {u['cells']} cells"
+            f" ({100 * u['cover']:.0f}%), never read; bits nearest tag"
+            f" {u['nearest_id']} ({u['nearest_hamming']} off)"
+        )
+    print(f"      -> {_of(int(m['n_kept_ids']))} ids")
+    print(
+        f"  located/frame: mean {m['occupancy_mean']:.1f}"
+        f"  median {m['occupancy_median']:.0f}"
+        f"  range {int(m['occupancy_min'])}-{int(m['occupancy_max'])}"
+        + (f"  ({100 * m['occupancy_frac']:.0f}% of {nb})" if nb else "")
+    )
+    print(coverage_line(m))
+    print(
+        f"    misreads={m['misreads_deleted']}"
+        f" | fills={m['yolo_inferred_count']}"
+        f" | anchors={m['anchors']} (dropped {m['anchors_dropped']})"
+        f" | speed check removed={m['final_check_removed']}"
+        f" | look-alike boxes={m['lookalike_boxes']}"
+        f" | interp={m['filled_count']}"
+        f" | heading for {m['heading_ants']}/{m['n_kept_ids']} ants"
+        f" | {m['seconds']:.1f}s"
+    )
+    return (pkl_path, None)
+
+
 def _clean_one_pickle(
     pkl_path: str,
     output_path: str | None,
-    min_detections: int,
+    min_detections: int | None,
+    min_detection_frac: float,
+    nb_tags: int | None,
     interp_limit: int,
     max_jump: float,
     write_csv: bool = False,
@@ -1503,17 +1995,29 @@ def _clean_one_pickle(
     tag_size_multiplier: float | None = None,
     max_consecutive_misses: int | None = None,
     rechain_affected_only: bool | None = None,
+    clf_verify: bool | None = None,
+    clf_verify_min_run: int | None = None,
+    clf_verify_max_hamming: int | None = None,
+    clf_verify_min_support: int | None = None,
+    clf_min_margin: float | None = None,
+    clf_verify_window: int | None = None,
+    clf_max_rounds: int | None = None,
+    clf_long_gaps: bool | None = None,
+    clf_seed_min_reads: int | None = None,
+    clf_admit_ids: bool | None = None,
     recover_long_gaps: bool | None = None,
     min_gap_recovery_frames: int | None = None,
     final_jump_pass: bool | None = None,
     tag_size_mm: float | None = None,
     debug_snapshots: bool = False,
+    clean_mode: str = "default",
+    use_classifier: bool = True,
 ) -> tuple[str, str | None]:
     """Clean a single pickle. Returns ``(pkl_path, None)`` on success,
     or ``(pkl_path, error_message)`` on failure."""
     import traceback
 
-    from yoto.cleaning import clean_tracking_data
+    from yoto.cleaning import clean_tracking_data, coverage_line
     from yoto.exceptions import EmptyTrackingError
     from yoto.constants import (
         DEFAULT_FINAL_JUMP_PASS,
@@ -1534,6 +2038,33 @@ def _clean_one_pickle(
         max_consecutive_misses = DEFAULT_MAX_CONSECUTIVE_MISSES
     if rechain_affected_only is None:
         rechain_affected_only = DEFAULT_RECHAIN_AFFECTED_ONLY
+    if clf_verify is None:
+        clf_verify = DEFAULT_CLF_VERIFY
+    if clf_verify_min_run is None:
+        clf_verify_min_run = DEFAULT_CLF_VERIFY_MIN_RUN
+    if clf_verify_max_hamming is None:
+        clf_verify_max_hamming = DEFAULT_CLF_VERIFY_MAX_HAMMING
+    if clf_verify_min_support is None:
+        clf_verify_min_support = DEFAULT_CLF_VERIFY_MIN_SUPPORT
+    if clf_min_margin is None:
+        clf_min_margin = DEFAULT_CLF_MIN_MARGIN
+    if clf_verify_window is None:
+        clf_verify_window = DEFAULT_CLF_VERIFY_WINDOW
+    if clf_max_rounds is None:
+        clf_max_rounds = DEFAULT_CLF_MAX_ROUNDS
+    default_long_gaps = True if clf_long_gaps is None else bool(clf_long_gaps)
+    if clf_long_gaps is None:
+        clf_long_gaps = DEFAULT_CLF_LONG_GAPS
+    # --clf-long-gaps sets the stage; the two finer flags override their part.
+    if clf_seed_min_reads is None:
+        clf_seed_min_reads = (
+            CLF_LONG_GAPS_SEED_MIN_READS
+            if clf_long_gaps
+            else DEFAULT_CLF_SEED_MIN_READS
+        )
+    if clf_admit_ids is None:
+        clf_admit_ids = True if clf_long_gaps else DEFAULT_CLF_ADMIT_IDS
+    clf_find_unreadable = bool(clf_long_gaps) or DEFAULT_CLF_FIND_UNREADABLE
     if recover_long_gaps is None:
         recover_long_gaps = DEFAULT_RECOVER_LONG_GAPS
     if min_gap_recovery_frames is None:
@@ -1566,14 +2097,46 @@ def _clean_one_pickle(
         # The _yolo.pkl sidecar is the single source of YOLO boxes; we
         # filter to the undecoded subset (decoded==False) for the fill.
         undecoded_df = None
+        clf_logits = None
+        clf_codebook = None
         if yolo_fill and is_pickle(pkl_path):
             yolo_path = find_pickle(strip_pickle_ext(pkl_path) + "_yolo")
             if yolo_path is not None:
                 yolo_df = pd.read_pickle(yolo_path)
-                undecoded_df = yolo_df[~yolo_df["decoded"].astype(bool)].copy()
+                undecoded_mask = ~yolo_df["decoded"].astype(bool)
+                undecoded_df = yolo_df[undecoded_mask].copy()
                 print(
                     f"YOLO-fill source: {os.path.basename(yolo_path)} "
                     f"(filtered to {len(undecoded_df)} undecoded boxes)"
+                )
+                # The logit sidecar covers every YOLO box, so it is sliced
+                # with the same mask that produced undecoded_df.
+                if clean_mode == "default" and use_classifier:
+                    from yoto.tag_decode import load_verification_logits
+
+                    clf_logits, clf_codebook = load_verification_logits(
+                        pkl_path, yolo_df, undecoded_mask.to_numpy()
+                    )
+                elif clf_verify and clean_mode == "prototype":
+                    from yoto.tag_decode import load_verification_logits
+
+                    clf_logits, clf_codebook = load_verification_logits(
+                        pkl_path, yolo_df, undecoded_mask.to_numpy()
+                    )
+                    if clf_logits is None:
+                        print(
+                            "classifier verification requested but "
+                            "unavailable — continuing without it"
+                        )
+            else:
+                # Said out loud: without the sidecar clean only interpolates,
+                # and a misnamed copy is otherwise easy to miss.
+                print(
+                    "WARNING: no YOLO-fill source "
+                    f"({os.path.basename(strip_pickle_ext(pkl_path))}_yolo"
+                    f"{PICKLE_EXT} next to the raw pickle) -- YOLO-fill"
+                    + (" and the classifier stages" if clf_verify else "")
+                    + " skipped"
                 )
 
         # Resolve output_path up-front so debug snapshots land in the
@@ -1595,9 +2158,50 @@ def _clean_one_pickle(
                 os.path.dirname(output_path), f"{stem}_snapshots"
             )
 
+        if clean_mode == "legacy":
+            return _clean_one_legacy(
+                pkl_path,
+                frame_data,
+                output_path,
+                undecoded_df,
+                min_detections,
+                interp_limit,
+                max_jump,
+                yolo_fill_limit,
+                tag_size_multiplier,
+                max_consecutive_misses,
+                rechain_affected_only,
+                recover_long_gaps,
+                min_gap_recovery_frames,
+                final_jump_pass,
+                tag_size_mm,
+                debug_snapshot_dir,
+                write_csv,
+                raw_csv if write_csv else None,
+            )
+        if clean_mode == "default":
+            return _clean_one_default(
+                pkl_path,
+                frame_data,
+                output_path,
+                undecoded_df,
+                clf_logits,
+                clf_codebook,
+                min_detections,
+                min_detection_frac,
+                nb_tags,
+                interp_limit,
+                clf_min_margin,
+                default_long_gaps,
+                tag_size_mm,
+                write_csv,
+                raw_csv if write_csv else None,
+            )
         cleaned, _id_list, metrics = clean_tracking_data(
             frame_data,
             min_detections=min_detections,
+            min_detection_frac=min_detection_frac,
+            nb_tags=nb_tags,
             interpolation_limit=interp_limit,
             max_jump_distance=max_jump,
             undecoded_df=undecoded_df,
@@ -1605,6 +2209,17 @@ def _clean_one_pickle(
             tag_size_multiplier=tag_size_multiplier,
             max_consecutive_misses=max_consecutive_misses,
             rechain_affected_only=rechain_affected_only,
+            clf_logits=clf_logits,
+            clf_codebook=clf_codebook,
+            clf_verify_min_run=clf_verify_min_run,
+            clf_verify_max_hamming=clf_verify_max_hamming,
+            clf_verify_min_support=clf_verify_min_support,
+            clf_min_margin=clf_min_margin,
+            clf_verify_window=clf_verify_window,
+            clf_max_rounds=clf_max_rounds,
+            clf_seed_min_reads=clf_seed_min_reads,
+            clf_admit_ids=clf_admit_ids,
+            clf_find_unreadable=clf_find_unreadable,
             recover_long_gaps=recover_long_gaps,
             min_gap_recovery_frames=min_gap_recovery_frames,
             final_jump_pass=final_jump_pass,
@@ -1613,7 +2228,9 @@ def _clean_one_pickle(
         )
         if debug_snapshot_dir is not None:
             print(f"Debug snapshots: {debug_snapshot_dir}")
+        cleaned.attrs["yoto_clean_mode"] = "prototype"
         cleaned.to_pickle(output_path)
+        print("  clean mode: prototype")
         print(f"Cleaned: {output_path}")
         _mm_per_px = cleaned.attrs.get("yoto_mm_per_px", float("nan"))
         _side_px = cleaned.attrs.get("yoto_median_tag_side_px", float("nan"))
@@ -1628,15 +2245,102 @@ def _clean_one_pickle(
             _write_csv(cleaned, clean_csv)
             print(f"  CSV:   {raw_csv}")
             print(f"  CSV:   {clean_csv}")
-        _n = metrics["total_samples"]
-        _raw = metrics["total_detections"]
-        _final = metrics["final_count"]
-        _raw_pct = 100.0 * _raw / _n if _n else 0.0
-        _final_pct = 100.0 * _final / _n if _n else 0.0
+        _nb = int(metrics["nb_tags"])
+        _adm = cleaned.attrs.get("yoto_clf_admitted_ids") or []
+        _below = cleaned.attrs.get("yoto_below_floor_ids") or []
+        _unread = cleaned.attrs.get("yoto_clf_unreadable_tracks") or []
+        _long_gaps_on = bool(clf_seed_min_reads or clf_admit_ids)
+        # The long-gap stage runs on the classifier; asked for without it, the
+        # summary says why nothing happened instead of reporting a search.
+        _no_clf = not cleaned.attrs.get("yoto_clf_verify")
+        if _nb:
+
+            def _left(n_ids: int) -> str:
+                miss = _nb - n_ids
+                return f"{miss} missing" if miss > 0 else "all found"
+
+            _n1 = int(metrics["n_decoded_ids"])
+            _n2 = _n1 + len(_adm)
+            _n3 = int(metrics["n_kept_ids"])
+            print(
+                f"  [1] main clean:   {_n1}/{_nb} ids from AprilTag decodes"
+                f" (>= {metrics['min_detections']} detections) -- {_left(_n1)}"
+            )
+            if not _long_gaps_on:
+                print("  [2] long gaps:    off (--clf-long-gaps)")
+            elif _no_clf:
+                print(
+                    "  [2] long gaps:    not run -- needs the classifier"
+                    " (--clf-verify True and the _clf_logits.npz sidecar)"
+                )
+            elif _n1 >= _nb and not metrics.get("fill_seeds"):
+                print("  [2] long gaps:    nothing missing")
+            else:
+                print(f"  [2] long gaps:    classifier reads, {_left(_n1)}")
+                if _adm:
+                    _shown = ", ".join(
+                        f"tag {a['tag_id']} ({a['decodes']} decodes,"
+                        f" {a['reads']} reads)"
+                        for a in _adm
+                    )
+                    print(f"        admitted: {_shown}")
+                if metrics.get("fill_seeds"):
+                    print(
+                        f"        seeds: {metrics['fill_seeds']} ->"
+                        f" {metrics['fill_seeded_tracklets_assigned']} tracklets"
+                        f" ({metrics['fill_seeded_cells_assigned']} cells)"
+                    )
+                _tail = ""
+                if _n2 < _nb and _below:
+                    _tail = (
+                        " (best below floor: "
+                        + ", ".join(f"tag {i} ({n})" for i, n in _below[: _nb - _n2])
+                        + ")"
+                    )
+                print(f"        -> {_n2}/{_nb} ids -- {_left(_n2)}{_tail}")
+            if not clf_find_unreadable:
+                print("  [3] last stretch: off (--clf-long-gaps)")
+            elif _no_clf:
+                print("  [3] last stretch: not run -- needs the classifier")
+            elif _n2 >= _nb:
+                print("  [3] last stretch: nothing missing")
+            else:
+                print(f"  [3] last stretch: {_left(_n2)}, unreadable-tag search")
+                for u in _unread:
+                    print(
+                        f"        found: id {u['tag_id']} -- {u['cells']} cells"
+                        f" ({100 * u['cover']:.0f}%), f{u['first_frame']}-"
+                        f"f{u['last_frame']}, never read; bits nearest tag"
+                        f" {u['nearest_id']} ({u['nearest_hamming']} off,"
+                        f" next {u['second_hamming']})"
+                    )
+                if not _unread:
+                    print("        none found")
+                print(f"        -> {_n3}/{_nb} ids -- {_left(_n3)}")
+        else:
+            print(
+                f"  ids: {metrics['n_kept_ids']}/{metrics['n_input_ids']} kept "
+                f"(>= {metrics['min_detections']} detections)"
+            )
+            if _adm:
+                _shown = ", ".join(
+                    f"tag {a['tag_id']} ({a['decodes']} decodes, {a['reads']} reads)"
+                    for a in _adm
+                )
+                print(f"    admitted on classifier reads: {_shown}")
         print(
-            f"  raw: {_raw}/{_n} ({_raw_pct:.1f}%)"
-            f"  →  final: {_final}/{_n} ({_final_pct:.1f}%)"
+            f"  located/frame: mean {metrics['occupancy_mean']:.1f}"
+            f"  median {metrics['occupancy_median']:.0f}"
+            f"  range {int(metrics['occupancy_min'])}-"
+            f"{int(metrics['occupancy_max'])}"
+            + (
+                f"  ({100 * metrics['occupancy_frac']:.0f}% of "
+                f"{int(metrics['nb_tags'])})"
+                if metrics["nb_tags"]
+                else ""
+            )
         )
+        print(coverage_line(metrics))
         print(
             f"    errors={metrics['original_bad_count']} ({metrics['error_pct']:.2f}%)"
             f" | interp={metrics['filled_count']}"
@@ -1648,6 +2352,25 @@ def _clean_one_pickle(
             f" | jump_del={metrics['final_jump_deleted_count']}"
             f" | max_move={metrics['max_move_px']:.1f}px"
         )
+        if metrics["fill_tracklets_total"]:
+            print(
+                f"    registry: {metrics['fill_tracklets_assigned']}/"
+                f"{metrics['fill_tracklets_total']} tracklets placed"
+                f" ({metrics['fill_cells_assigned']} cells,"
+                f" {metrics['fill_cells_unverified']} unread)"
+                f" | handed over={metrics['clf_cells_reassigned']}"
+                f" | cuts: identity={metrics['fill_cuts_classifier']}"
+                f" trajectory={metrics['fill_cuts_trajectory']}"
+                f" | dropped: same-animal="
+                f"{metrics['fill_cells_dropped_same_animal']}"
+                f" conflict={metrics['fill_cells_dropped_conflict']}"
+                f" decode={metrics['fill_cells_dropped_decode']}"
+                f" unjoined={metrics['fill_cells_dropped_continuity']}"
+                f" | interp removed: speed={metrics['fill_interp_removed_speed']}"
+                f" same-animal={metrics['fill_interp_removed_same_animal']}"
+                f" | noted={metrics['clf_candidates']}"
+                f" | rounds={metrics['fill_rounds_used']}"
+            )
         return (pkl_path, None)
     except EmptyTrackingError as exc:
         # No usable tracks (empty input, or every tag below min_detections).
@@ -1668,6 +2391,22 @@ def _run_clean(args: argparse.Namespace) -> None:
     if args.parallel is not None and args.parallel < 1:
         print("Error: --parallel must be >= 1")
         sys.exit(1)
+
+    conflicts = _clean_mode_conflicts(args)
+    if conflicts:
+        print(
+            f"Error: --clean-mode {args.clean_mode} does not use "
+            + ", ".join(conflicts)
+            + ".  Drop the flag(s), or pick the mode that uses them "
+            "(--clean-mode prototype / legacy)."
+        )
+        sys.exit(1)
+    if args.interp_limit is None:
+        args.interp_limit = (
+            DEFAULT_MODE_INTERPOLATION_LIMIT
+            if args.clean_mode == "default"
+            else DEFAULT_INTERPOLATION_LIMIT
+        )
 
     if args.video_nb is not None:
         # Resolve videos in the directory, pick the selected one(s), then
@@ -1717,7 +2456,11 @@ def _run_clean(args: argparse.Namespace) -> None:
     if use_parallel:
         worker_tmpl = [sys.executable, "-m", "yoto.cli", "clean", "{}"]
         worker_tmpl.extend(["--dataname", args.dataname])
-        worker_tmpl.extend(["--min-detections", str(args.min_detections)])
+        if args.min_detections is not None:
+            worker_tmpl.extend(["--min-detections", str(args.min_detections)])
+        worker_tmpl.extend(["--min-detection-frac", str(args.min_detection_frac)])
+        if args.nb_tags is not None:
+            worker_tmpl.extend(["--nb-tags", str(args.nb_tags)])
         worker_tmpl.extend(["--interp-limit", str(args.interp_limit)])
         worker_tmpl.extend(["--max-jump", str(args.max_jump)])
         if args.csv:
@@ -1729,6 +2472,25 @@ def _run_clean(args: argparse.Namespace) -> None:
             ["--max-consecutive-misses", str(args.max_consecutive_misses)]
         )
         worker_tmpl.extend(["--rechain-affected-only", str(args.rechain_affected_only)])
+        worker_tmpl.extend(["--clf-verify", str(args.clf_verify)])
+        worker_tmpl.extend(["--clf-verify-min-run", str(args.clf_verify_min_run)])
+        worker_tmpl.extend(
+            ["--clf-verify-max-hamming", str(args.clf_verify_max_hamming)]
+        )
+        worker_tmpl.extend(
+            ["--clf-verify-min-support", str(args.clf_verify_min_support)]
+        )
+        worker_tmpl.extend(["--clf-min-margin", str(args.clf_min_margin)])
+        worker_tmpl.extend(["--clf-verify-window", str(args.clf_verify_window)])
+        worker_tmpl.extend(["--clf-max-rounds", str(args.clf_max_rounds)])
+        worker_tmpl.extend(["--clean-mode", args.clean_mode])
+        worker_tmpl.extend(["--use-classifier", str(args.use_classifier)])
+        if args.clf_long_gaps is not None:
+            worker_tmpl.extend(["--clf-long-gaps", str(args.clf_long_gaps)])
+        if args.clf_seed_min_reads is not None:
+            worker_tmpl.extend(["--clf-seed-min-reads", str(args.clf_seed_min_reads)])
+        if args.clf_admit_ids is not None:
+            worker_tmpl.extend(["--clf-admit-ids", str(args.clf_admit_ids)])
         worker_tmpl.extend(["--recover-long-gaps", str(args.recover_long_gaps)])
         worker_tmpl.extend(
             ["--min-gap-recovery-frames", str(args.min_gap_recovery_frames)]
@@ -1757,6 +2519,8 @@ def _run_clean(args: argparse.Namespace) -> None:
                 pkl_path=pkl,
                 output_path=args.output if len(pkl_paths) == 1 else None,
                 min_detections=args.min_detections,
+                min_detection_frac=args.min_detection_frac,
+                nb_tags=args.nb_tags,
                 interp_limit=args.interp_limit,
                 max_jump=args.max_jump,
                 write_csv=args.csv,
@@ -1765,11 +2529,23 @@ def _run_clean(args: argparse.Namespace) -> None:
                 tag_size_multiplier=args.tag_size_multiplier,
                 max_consecutive_misses=args.max_consecutive_misses,
                 rechain_affected_only=args.rechain_affected_only,
+                clf_verify=args.clf_verify,
+                clf_verify_min_run=args.clf_verify_min_run,
+                clf_verify_max_hamming=args.clf_verify_max_hamming,
+                clf_verify_min_support=args.clf_verify_min_support,
+                clf_min_margin=args.clf_min_margin,
+                clf_verify_window=args.clf_verify_window,
+                clf_max_rounds=args.clf_max_rounds,
+                clf_long_gaps=args.clf_long_gaps,
+                clf_seed_min_reads=args.clf_seed_min_reads,
+                clf_admit_ids=args.clf_admit_ids,
                 recover_long_gaps=args.recover_long_gaps,
                 min_gap_recovery_frames=args.min_gap_recovery_frames,
                 final_jump_pass=args.final_jump_pass,
                 tag_size_mm=args.tag_size,
                 debug_snapshots=args.debug_snapshots,
+                clean_mode=args.clean_mode,
+                use_classifier=args.use_classifier,
             )
             if result[1] is not None:
                 logging.getLogger(__name__).error(
@@ -3565,6 +4341,195 @@ def _run_optimize_preset(args: argparse.Namespace) -> None:
     )
 
 
+_CLF_STAGES = ("pool", "train", "calibrate")
+
+
+def _add_train_classifier_parser(subparsers: argparse._SubParsersAction) -> None:
+    p = subparsers.add_parser(
+        "train-classifier",
+        help="Train the tag classifier: pool -> train -> calibrate",
+        description=(
+            "Build a synthetic pool from a testset, train the tag classifier, "
+            "and calibrate its threshold on one video.  --stages runs any "
+            "part; each stage reads the previous one's output from --out-dir."
+        ),
+    )
+    p.add_argument("recording", help="Recording folder (testset and calibration video)")
+    p.add_argument(
+        "--testset-dir",
+        default=None,
+        help="Testset directory (default: "
+        "<recording>/tracking/training/apriltag_testset)",
+    )
+    p.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output folder (default: <recording>/tracking/training/tag_classifier)",
+    )
+    p.add_argument(
+        "--stages",
+        default=",".join(_CLF_STAGES),
+        help="Comma list of stages to run (default: pool,train,calibrate)",
+    )
+    p.add_argument(
+        "--overwrite",
+        type=_str_to_bool,
+        default=False,
+        help="Replace a stage's existing output (default: False)",
+    )
+    p.add_argument(
+        "--pool-size",
+        type=int,
+        default=CLF_TRAIN_POOL_SIZE,
+        help=f"Synthetic training samples (default: {CLF_TRAIN_POOL_SIZE})",
+    )
+    p.add_argument(
+        "--negative-frac",
+        type=float,
+        default=CLF_TRAIN_NEGATIVE_FRAC,
+        help=f"Share of no-tag samples (default: {CLF_TRAIN_NEGATIVE_FRAC})",
+    )
+    p.add_argument(
+        "--arch", default=CLF_TRAIN_ARCH, help=f"Model (default: {CLF_TRAIN_ARCH})"
+    )
+    p.add_argument(
+        "--epochs",
+        type=int,
+        default=CLF_TRAIN_EPOCHS,
+        help=f"Epochs (default: {CLF_TRAIN_EPOCHS}; fewer is not comparable)",
+    )
+    p.add_argument(
+        "--seeds",
+        default=",".join(map(str, CLF_TRAIN_SEEDS)),
+        help="Comma list of training seeds; calibration keeps the best "
+        "(default: 101)",
+    )
+    p.add_argument(
+        "--batch",
+        type=int,
+        default=CLF_TRAIN_BATCH,
+        help=f"Batch size (default: {CLF_TRAIN_BATCH})",
+    )
+    p.add_argument(
+        "--lr",
+        type=float,
+        default=CLF_TRAIN_LR,
+        help=f"Peak learning rate (default: {CLF_TRAIN_LR:g})",
+    )
+    p.add_argument(
+        "--device", default="cuda", help="cuda or cpu, for training (default: cuda)"
+    )
+    p.add_argument(
+        "--video-nb",
+        default=None,
+        help="Calibration video index in <recording> (default: the first)",
+    )
+    p.add_argument(
+        "--dataname",
+        default=None,
+        help="Detect dataname of the calibration video (needed by calibrate)",
+    )
+    p.add_argument(
+        "--precision",
+        type=float,
+        default=CLF_CALIB_PRECISION,
+        help=f"Precision the threshold is set at (default: {CLF_CALIB_PRECISION})",
+    )
+    p.add_argument(
+        "--reference-clean",
+        default=None,
+        help="Clean file to score against instead of an in-memory clean with "
+        "the classifier off",
+    )
+    p.set_defaults(func=_run_train_classifier)
+
+
+def _run_train_classifier(args: argparse.Namespace) -> None:
+    from yoto.tuning import classifier_pipeline as cp
+
+    # Pool generation, epochs and calibration report through logging; without
+    # this a run of twenty minutes prints nothing after "Output:".
+    _configure_logging(False)
+    stages = [s.strip() for s in args.stages.split(",") if s.strip()]
+    bad = [s for s in stages if s not in _CLF_STAGES]
+    if bad:
+        print(f"Error: unknown stage(s) {bad} -- choose from {list(_CLF_STAGES)}")
+        sys.exit(1)
+    rec = os.path.abspath(args.recording)
+    out_dir = args.out_dir or os.path.join(
+        rec, TRACKING_DIR, TRAINING_SUBDIR, "tag_classifier"
+    )
+    testset_dir = args.testset_dir or _resolve_testset_dir(rec)
+    seeds = tuple(int(s) for s in args.seeds.split(","))
+    print(f"Output: {out_dir}")
+    try:
+        if "calibrate" in stages and not args.dataname:
+            raise cp.StageInputError(
+                "calibrate needs --dataname (the detect run of the calibration "
+                "video)"
+            )
+        if "pool" in stages:
+            print(f"Testset: {testset_dir}")
+            cp.pool_stage(
+                testset_dir,
+                out_dir,
+                pool_size=args.pool_size,
+                negative_frac=args.negative_frac,
+                overwrite=args.overwrite,
+            )
+        if "train" in stages:
+            cp.train_stage(
+                out_dir,
+                seeds=seeds,
+                arch=args.arch,
+                epochs=args.epochs,
+                batch=args.batch,
+                lr=args.lr,
+                device=args.device,
+                overwrite=args.overwrite,
+            )
+        if "calibrate" in stages:
+            videos = _apply_video_nb(_resolve_video_paths(rec), args.video_nb or "0")
+            video = videos[0]
+            stem = os.path.splitext(os.path.basename(video))[0]
+            raw_dir = _tracking_layout(rec)["raw_data"]
+            name = _normalize_dataname(args.dataname)
+            raw_path = find_pickle(os.path.join(raw_dir, f"{stem}{name}"))
+            yolo_path = find_pickle(os.path.join(raw_dir, f"{stem}{name}_yolo"))
+            if raw_path is None or yolo_path is None:
+                raise cp.StageInputError(
+                    f"no detect output for {stem} with dataname {args.dataname!r} "
+                    f"in {raw_dir} (need the raw pickle and its _yolo sidecar)"
+                )
+            ref = pd.read_pickle(args.reference_clean) if args.reference_clean else None
+            res = cp.calibrate_stage(
+                out_dir,
+                video,
+                pd.read_pickle(raw_path),
+                pd.read_pickle(yolo_path),
+                reference_clean=ref,
+                precision=args.precision,
+                overwrite=args.overwrite,
+                flags={k: v for k, v in vars(args).items() if k != "func"},
+            )
+            print(
+                f"Best seed {res['best_seed']}: threshold {res['threshold_99']:.4f}, "
+                f"{res['rescued_at_99']:.0f} boxes rescued at "
+                f"{100 * args.precision:.0f}% precision ({res['reference']})"
+            )
+            for s, e in res["per_seed"].items():
+                print(
+                    f"  seed {s}: threshold {e['threshold_99']:.4f}  rescued "
+                    f"{e['rescued_at_99']:.0f}  new cells {e['new_cells']}  "
+                    f"spurious ids {e['spurious_ids']}  non-donor ids read "
+                    f"{e['non_donor_reads']}"
+                )
+            print(f"Wrote {cp.final_path(out_dir)}")
+    except cp.StageInputError as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
+
+
 def _add_build_crop_dataset_parser(subparsers: argparse._SubParsersAction) -> None:
     from yoto.tuning.crop_dataset import DEFAULT_COPY_JOBS
 
@@ -3781,7 +4746,12 @@ def _add_build_yolo_dataset_parser(subparsers: argparse._SubParsersAction) -> No
         ),
     )
     p.add_argument("--host", default="127.0.0.1", help="Review server bind address")
-    p.add_argument("--port", type=int, default=8000, help="Review server port")
+    p.add_argument(
+        "--port",
+        type=int,
+        default=YOLO_DATASET_PORT,
+        help=f"Review server port (default {YOLO_DATASET_PORT})",
+    )
     p.add_argument(
         "--open",
         type=_str_to_bool,
@@ -3859,7 +4829,7 @@ def _add_train_parser(subparsers: argparse._SubParsersAction) -> None:
         help=(
             "Preset and model training tools (build-testset, "
             "subsample-testset, optimize-preset, compare-presets, "
-            "build-yolo-dataset, build-crop-dataset)"
+            "build-yolo-dataset, build-crop-dataset, train-classifier)"
         ),
     )
     train_sub = train_p.add_subparsers(dest="train_command")
@@ -3869,6 +4839,7 @@ def _add_train_parser(subparsers: argparse._SubParsersAction) -> None:
     _add_compare_presets_parser(train_sub)
     _add_build_yolo_dataset_parser(train_sub)
     _add_build_crop_dataset_parser(train_sub)
+    _add_train_classifier_parser(train_sub)
     train_p.set_defaults(func=_run_train)
 
 
@@ -3879,7 +4850,7 @@ def _run_train(args: argparse.Namespace) -> None:
         print(
             "yoto train — available sub-commands: build-testset, "
             "subsample-testset, optimize-preset, compare-presets, "
-            "build-yolo-dataset, build-crop-dataset"
+            "build-yolo-dataset, build-crop-dataset, train-classifier"
         )
         print("Run 'yoto train <sub-command> --help' for details.")
         _sys.exit(1)

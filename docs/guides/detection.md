@@ -188,6 +188,9 @@ yoto detect /path/to/frame.jpg --no-yolo
 | `--no-yolo` | off | Skip YOLO entirely and run AprilTag on the full image. Portable pipeline only — `--use-nvdec` is ignored. Takes no value. |
 | `--no-enhance` | off | Skip all image enhancement and decode the raw grayscale crop. Takes no value. |
 | `--debug` | off | Per-stage profiling output |
+| `--tag-classifier` | none | Path to a tag-classifier checkpoint (`MODEL.PT`, see [Training the tag classifier](training.md#training-the-tag-classifier)). Reads every YOLO box with a CNN on the GPU, alongside AprilTag, and records the answer per box. Nothing is substituted: the main pickle stays AprilTag-only and `clean` decides what to trust. Fast pipeline only (`--use-nvdec True`). |
+| `--tag-classifier-tta` | from the checkpoint | Average the classifier over four rotations of each crop. Defaults to the setting the checkpoint's threshold was calibrated with. Costs ~12% of detect throughput. |
+| `--allowed-ids` | every id of the family | Tag ids actually printed for the colony (comma-separated, `A-B` ranges allowed). Restricts the classifier's codebook, so it can never answer an id that is not present. |
 
 ## How It Works
 
@@ -217,6 +220,12 @@ Two sidecars are written next to the main pickle:
 |------|---------|---------|
 | `<stem>_yolo.pkl.zst` | always (disable with `--save-yolo False`) | Every YOLO box per frame with columns `box_x1/y1/x2/y2`, `center_x/y`, `confidence`, `decoded`, `tag_id` (`-1` when undecoded). Used by `yoto clean --yolo-fill True` and `yoto render --undecoded`. |
 | `<stem>_quads.pkl.zst` | off by default (`--save-quads True` to enable) | Raw AprilTag quads for every quad found, decoded or not, in the same corner columns. Used by `yoto render --quads` for debug overlays. |
+| `<stem>_clf_logits.npz` | with `--tag-classifier` | The classifier's raw bit logits for every YOLO box (float16, row-aligned with the `_yolo` sidecar, with a `frame` array to check that), plus the tag family and id count of the codebook and the path of the checkpoint. `yoto clean` reads it to anchor fills, forbid boxes read as another tag and admit ids; see [the cleaning guide](cleaning.md#classifier-in-default-mode). |
+
+With `--tag-classifier`, the `_yolo` sidecar also gets the classifier's answer per
+box: `clf_tag_id`, `clf_confidence`, `clf_tag_prob`, `clf_tag_logit` and
+`clf_bit_margin`. The classifier reads each box on its own, frame by frame; evidence
+across frames is left to `clean`.
 
 ### Reading corners
 

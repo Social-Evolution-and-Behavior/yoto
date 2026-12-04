@@ -142,6 +142,50 @@ yoto train build-yolo-dataset /path/to/recordings/ --precompute-only True
 yoto train build-yolo-dataset /path/to/recordings/   # serves the cache
 ```
 
+## Training the tag classifier
+
+`yoto train train-classifier` retrains the classifier that `detect
+--tag-classifier` and `clean --clf-verify` use, on your own recordings:
+
+```bash
+yoto train build-testset /path/to/recording --dataname myrun     # once
+yoto train train-classifier /path/to/recording --dataname myrun --video-nb 0
+```
+
+It runs three stages, each writing under `--out-dir` (default
+`<recording>/tracking/training/tag_classifier/`):
+
+| stage | does | takes |
+|---|---|---|
+| `pool` | donor crops from the testset's decoded tags, split by video (the last 20% of videos held out; with a single video, blocks of frames), then 900,000 synthetic training samples, 25,000 validation samples and the real crops | ~8 min, 2.2 GB |
+| `train` | `stn-bitcnn`, 40 epochs, one model per `--seeds` | ~10.5 min per seed on an RTX-class GPU |
+| `calibrate` | every model over one video's YOLO boxes; the threshold at 99% precision against clean's YOLO fills; the best seed saved as `tag_classifier.pt` | needs a CUDA GPU with NVDEC |
+
+`--stages train` reruns training on the existing pool (for example with more
+seeds); `--stages calibrate` calibrates on another video.  A stage never
+replaces its own output without `--overwrite True`.
+
+Calibration scores against clean run in memory with the classifier off, so a
+new model is never graded against an older classifier.  `--reference-clean
+FILE` uses a clean you trust more instead; one made with the classifier
+warns.  The precision is agreement with clean's chain matcher, not ground
+truth.
+
+The in-memory reference is clean as the installed yoto runs it today.  To
+compare a new model like for like with an earlier one, score both against
+the same file: the shipped model's 386,125 rescued boxes were measured
+against `000000_newnew-preset_clean.pkl.zst` (made by yoto 1.0.1), so pass
+that as `--reference-clean`.  The rescued count includes reads of ids the
+reference does not track, as the shipped scoring did; the report lists
+those ids separately.
+
+`tag_classifier.pt` carries everything `detect` needs plus `threshold_99`,
+`donor_ids` (the ids with real crops behind them) and `provenance` (every
+flag, the calibration video and each seed's counts).  The report lists ids
+read often that clean does not track, and ids read without a real donor
+crop.  Only box-crop models load; older centre-crop checkpoints are refused.
+Fewer than 40 epochs warns: run-to-run noise at 12 epochs was +/-15%.
+
 ## Building a tag-classifier dataset
 
 `build-crop-dataset` reorganises the crops written by `build-testset` into an
