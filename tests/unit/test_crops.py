@@ -387,6 +387,7 @@ class TestExport:
         cap.release()
         assert decoded == 45
 
+    @ffmpeg_required
     def test_decoding_stops_after_the_last_clip(self, tmp_path) -> None:
         # A tag tracked only at the start of a long video must not cost a
         # decode of the whole thing.
@@ -411,6 +412,7 @@ class TestExport:
         )
         assert seen == 20
 
+    @ffmpeg_required
     def test_a_progress_bar_is_shown(self, tmp_path, capsys) -> None:
         # A sequential run has no status files; the only progress the user
         # sees is this bar, so its absence is silent.
@@ -426,6 +428,7 @@ class TestExport:
         )
         assert "Cropping fake.mp4" in capsys.readouterr().err
 
+    @ffmpeg_required
     def test_the_bar_is_silenced_for_parallel_workers(
         self, tmp_path, capsys, monkeypatch
     ) -> None:
@@ -442,6 +445,7 @@ class TestExport:
         )
         assert "Cropping" not in capsys.readouterr().err
 
+    @ffmpeg_required
     def test_progress_is_published_for_a_parallel_run(
         self, tmp_path, monkeypatch
     ) -> None:

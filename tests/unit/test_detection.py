@@ -587,6 +587,7 @@ def test_image_detect_records_apriltag_params(tmp_path: Any) -> None:
     Two runs whose preset file differs must be told apart from the pickles
     alone, so the params are recorded as used, not as the preset's path.
     """
+    pytest.importorskip("apriltag")
     import cv2
 
     from yoto.detection import run_detection_images
