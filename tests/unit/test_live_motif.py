@@ -189,3 +189,47 @@ def test_without_an_output_dir_tracking_stays_beside_the_recording():
     )
     assert paths is not None
     assert paths.raw_dir.startswith("/mnt/motif/2026-09-15_14-00-00/tracking/")
+
+
+# --------------------------------------------------------------------------
+# The local Motif's own key (recnode-apikey), with no key file
+# --------------------------------------------------------------------------
+
+
+def test_local_host_key_comes_from_recnode_apikey(monkeypatch, tmp_path):
+    monkeypatch.delenv("MOTIF_API_KEY", raising=False)
+    monkeypatch.setattr(motif, "DEFAULT_KEY_FILES", ())
+    monkeypatch.setattr(motif, "local_api_key", lambda: "localkey")
+    for host in ("localhost", "127.0.0.1"):
+        assert motif.resolve_api_key(host, str(tmp_path / "none.txt")) == "localkey"
+
+
+def test_remote_host_never_uses_the_local_key(monkeypatch, tmp_path):
+    monkeypatch.delenv("MOTIF_API_KEY", raising=False)
+    monkeypatch.setattr(motif, "DEFAULT_KEY_FILES", ())
+    monkeypatch.setattr(motif, "local_api_key", lambda: "localkey")
+    with pytest.raises(LiveSessionError) as exc:
+        motif.resolve_api_key("os-motif99", str(tmp_path / "none.txt"))
+    assert "localkey" not in str(exc.value)
+
+
+def test_a_key_file_still_wins_for_the_local_host(monkeypatch, tmp_path):
+    monkeypatch.delenv("MOTIF_API_KEY", raising=False)
+    monkeypatch.setattr(motif, "local_api_key", lambda: "localkey")
+    key_file = tmp_path / "config.txt"
+    key_file.write_text("localhost fromfile\n")
+    assert motif.resolve_api_key("localhost", str(key_file)) == "fromfile"
+
+
+def test_local_api_key_runs_the_command(monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(motif.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(
+        motif.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="abc123\n"),
+    )
+    assert motif.local_api_key() == "abc123"
+    monkeypatch.setattr(motif.shutil, "which", lambda name: None)
+    assert motif.local_api_key() is None

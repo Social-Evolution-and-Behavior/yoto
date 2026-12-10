@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import socket
+import subprocess
 import time
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
@@ -35,6 +38,37 @@ class OutputPaths(NamedTuple):
     raw_dir: str
     parts_dir: str
     stem: str
+
+
+#: Host names that mean "the Motif on this computer".
+LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+#: The command a Motif machine provides to print its own API key; it is
+#: also how ``motifapi`` finds the key when none is given.
+LOCAL_KEY_COMMAND: str = "recnode-apikey"
+
+
+def is_local_host(host: str) -> bool:
+    return host in LOCAL_HOSTS or host == socket.gethostname()
+
+
+def local_api_key() -> str | None:
+    """This computer's Motif API key from ``recnode-apikey``, or None.
+
+    The key is never logged.
+    """
+    exe = shutil.which(LOCAL_KEY_COMMAND)
+    if exe is None:
+        return None
+    try:
+        out = subprocess.run(
+            [exe], capture_output=True, text=True, timeout=10, check=True
+        )
+    except (OSError, subprocess.SubprocessError):
+        logger.debug("%s failed", LOCAL_KEY_COMMAND)
+        return None
+    key = (out.stdout or "").strip()
+    return key or None
 
 
 def resolve_api_key(host: str, api_key_file: str | None = None) -> str:
@@ -64,6 +98,13 @@ def resolve_api_key(host: str, api_key_file: str | None = None) -> str:
                 parts = line.split()
                 if len(parts) >= 2 and parts[0] == host:
                     return parts[1]
+
+    # The Motif on this computer can give its own key: no file needed.
+    if is_local_host(host):
+        key = local_api_key()
+        if key:
+            return key
+        tried.append(LOCAL_KEY_COMMAND)
 
     raise LiveSessionError(
         f"No Motif API key for host {host!r}.  Set $MOTIF_API_KEY or add a "

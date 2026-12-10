@@ -14,7 +14,12 @@ from typing import NamedTuple
 
 import cv2
 
-from yoto.live.motif import DEFAULT_KEY_FILES, resolve_api_key
+from yoto.live.motif import (
+    DEFAULT_KEY_FILES,
+    LOCAL_KEY_COMMAND,
+    is_local_host,
+    resolve_api_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +63,13 @@ def _host_reachable(host: str, timeout: float) -> bool:
         return False
 
 
+def local_motif_available() -> bool:
+    """Whether this computer runs Motif (its key command is installed)."""
+    import shutil
+
+    return shutil.which(LOCAL_KEY_COMMAND) is not None
+
+
 def motif_hosts(api_key_file: str | None = None) -> list[str]:
     """Host names from all readable ``host key`` files, unioned and deduplicated.
 
@@ -81,6 +93,9 @@ def motif_hosts(api_key_file: str | None = None) -> list[str]:
                     if host not in seen:
                         hosts.append(host)
                         seen.add(host)
+    # The local Motif needs no key file: list it when no file names it.
+    if not any(is_local_host(h) for h in hosts) and local_motif_available():
+        hosts.append("localhost")
     return hosts
 
 

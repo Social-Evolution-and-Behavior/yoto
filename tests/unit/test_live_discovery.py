@@ -16,6 +16,7 @@ def test_motif_hosts_reads_host_names_from_the_key_file(tmp_path, monkeypatch):
 def test_motif_hosts_returns_empty_when_no_file(tmp_path, monkeypatch):
     monkeypatch.delenv("MOTIF_API_KEY", raising=False)
     monkeypatch.setattr(discovery, "DEFAULT_KEY_FILES", ())
+    monkeypatch.setattr(discovery, "local_motif_available", lambda: False)
     assert discovery.motif_hosts(str(tmp_path / "missing.txt")) == []
 
 
@@ -154,3 +155,13 @@ def test_probe_webcams_false_skips_probing_entirely(monkeypatch):
 
     monkeypatch.setattr(discovery, "_webcam_opens", boom)
     assert discovery.discover_sources(probe_webcams=False) == []
+
+
+def test_local_motif_is_discovered_without_a_key_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("MOTIF_API_KEY", raising=False)
+    monkeypatch.setattr(discovery, "DEFAULT_KEY_FILES", ())
+    monkeypatch.setattr(discovery, "local_motif_available", lambda: True)
+    assert discovery.motif_hosts(str(tmp_path / "missing.txt")) == ["localhost"]
+    key_file = tmp_path / "config.txt"
+    key_file.write_text("127.0.0.1 aaa\n")
+    assert discovery.motif_hosts(str(key_file)) == ["127.0.0.1"]

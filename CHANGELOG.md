@@ -4,6 +4,9 @@
 
 ### Added
 
+- `yoto live` reaches the Motif on its own computer with no key file: for
+  `localhost` it asks Motif for the key (`recnode-apikey`), and the
+  browser lists the local cameras.
 - **Tag classifier in `yoto live`.** `--tag-classifier MODEL.PT` reads
   every YOLO box: a confident read gives a tag a position where AprilTag
   failed (and counts toward the zone alert's time in zone), fills the

@@ -271,6 +271,11 @@ then `--api-key-file`, then `./config.txt`, then
 os-motif05 <key>
 ```
 
+On the Motif computer itself no file is needed: for `localhost` (or this
+computer's own name) `yoto live` asks Motif for its key with
+`recnode-apikey`, the way the Motif API does, and the browser lists the
+local cameras. A key file entry for the local host still wins.
+
 Keep that file out of version control — the key is never printed, logged
 or stored in the output pickle.
 

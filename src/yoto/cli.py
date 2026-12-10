@@ -847,7 +847,8 @@ def _add_live_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="PATH",
         help="File of 'host key' lines for the Motif API. Default: "
         "$MOTIF_API_KEY, then ./config.txt, then "
-        "~/.config/yoto/motif.txt.",
+        "~/.config/yoto/motif.txt; for the local Motif (localhost), "
+        "recnode-apikey needs no file.",
     )
     p.add_argument(
         "--start-recording",
