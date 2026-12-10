@@ -4,6 +4,17 @@
 
 ### Added
 
+- **Tag classifier in `yoto live`.** `--tag-classifier MODEL.PT` reads
+  every YOLO box: a confident read gives a tag a position where AprilTag
+  failed (and counts toward the zone alert's time in zone), fills the
+  classifier contradicts are refused, and every box's answer is saved
+  (`_yolo` columns plus `_clf_logits.npz`) for `clean`. The page shows how
+  often it agrees with AprilTag. Runs on the GPU or the CPU; the
+  classifier must match the session's tag family.
+- **Number of tags in `yoto live`.** `--nb-tags N` shows tags seen and
+  missing, and lets the classifier admit a tag AprilTag never decodes
+  when its reads are consistent (at most the missing number; removable
+  from the page).
 - **`yoto live` — real-time tracking.** Runs the same YOLO + AprilTag
   detection as `detect` on a camera stream. Sources are
   `motif://<host>/<serial>`, a webcam index, or an `rtsp://` /
@@ -39,6 +50,34 @@
   the camera is already recording — including from the Motif web
   interface — Start Recording attaches to that recording instead of
   starting a second one.
+- **Zone alert for `yoto live` (Slack).** Draw a rectangle, ellipse or
+  polygon on the page; the first tagged ant (or one from a watch list)
+  that stays inside for the set **time in zone** (`dwell_s`) sends one Slack message. Read
+  tags and confident YOLO fills count, predictions only pause the timer.
+  Re-arm by a button or automatically once the zone is empty (a confident
+  YOLO box still counts as an ant). Zone and settings save to a JSON
+  file (`--alert-file`), events go to `<stem>_alerts.csv`, replays are
+  marked `[REPLAY]`. Sending runs on its own thread and never slows
+  tracking. See [the live guide](guides/live.md#zone-alert-slack).
+- **Tag family menu in `yoto live`.** The Parameters panel now picks the
+  tag family from the families the decoder knows, and a change rebuilds
+  the decoder without restarting (`max_tag_id` follows the family when
+  it was still at the old default). The other fixed-choice knobs (the
+  enhancement stages, `tone_map`, the upscale method) are menus too;
+  they were shown read-only before.
+- **Parameter files for `yoto live`.** Save and Load in the Parameters
+  panel write every parameter (tag family and YOLO weights included) to a
+  JSON file and apply one back; Load also takes any AprilTag preset file.
+  `--params-file PATH` starts a session from one.
+- **`yoto live` page layout and zone drawing.** Parameters sit under
+  Camera and the zone alert under Counters, with the drawing controls at
+  the top of the zone box. Clicks are marked on the video while drawing.
+  An ellipse is fitted through four or more points clicked around its
+  edge. Save and Load open the desktop file dialog.
+- **`yoto live` keeps the last 5 status lines on the terminal** instead of
+  scrolling forever (`--status-lines N`, `0` for every line). Warnings and
+  log messages printed in between are kept, and output to a file still
+  gets every line.
 
 ### Fixed
 
@@ -53,6 +92,17 @@
   memory without bound.
 
 ### Changed
+
+- `yoto train train-classifier --dataname` now defaults to
+  `_apriltagDetect14`, like every other command, instead of stopping the
+  calibrate stage with an error.
+
+- **`yoto live` fills gaps with `clean`'s motion fill.** The same code as
+  the default `clean` (forward pass only), shared so fixes reach both. On
+  a raid video it put the right tag back on 99% of hidden decodes, against
+  70% for the old live fill. `--track-window`, `--track-fill-multiplier`,
+  `--track-fill-max-chain` and `--track-fill-max-drift` are no longer
+  used (still accepted, with a note).
 
 - **`yoto live`'s browser controls follow the camera, not the session.**
   **Start** now opens the camera and runs detection without writing

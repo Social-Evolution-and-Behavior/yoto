@@ -12,6 +12,7 @@
   </header>
 
   <main>
+    <div class="col">
     <section class="panel">
       <h2>Camera</h2>
       <ul id="source-list"></ul>
@@ -26,6 +27,29 @@
       <p id="error" class="error"></p>
     </section>
 
+    <section class="panel">
+      <h2>Parameters</h2>
+      <p id="params-lock-banner" class="warn" hidden>
+        Locked while a saving session runs — changing a parameter mid-run
+        makes the data non-uniform.
+        <button id="unlock-btn">Unlock anyway</button>
+      </p>
+      <p id="rebuild-error" class="warn" hidden></p>
+      <div class="row" id="preset-buttons"></div>
+      <label>Parameter file (path on the yoto machine)
+        <input type="text" id="params-file" placeholder="/path/params.json"></label>
+      <div class="row">
+        <button id="params-save-btn" type="button"
+                title="Write every parameter, tag family included, to this file">Save</button>
+        <button id="params-load-btn" type="button"
+                title="Apply a saved parameter file or an AprilTag preset file">Load</button>
+      </div>
+      <div id="params-panel"></div>
+      <p id="rebuild-indicator" class="muted" hidden>rebuilding decoder…</p>
+    </section>
+    </div>
+
+    <div class="col">
     <section class="panel">
       <h2>View</h2>
       <label><input type="checkbox" id="video-toggle" checked> Show video</label>
@@ -42,7 +66,10 @@
       <button id="fullscreen-btn">Fullscreen</button>
       <div id="video-row">
         <div id="video-wrap">
-          <img id="video" alt="live view">
+          <div id="video-stage">
+            <img id="video" alt="live view">
+            <svg id="zone-overlay" aria-hidden="true"></svg>
+          </div>
           <p id="video-idle" class="muted" hidden>No session running</p>
         </div>
         <fieldset id="overlay-toggles">
@@ -52,28 +79,11 @@
           <label><input type="checkbox" id="overlay-ids" checked> Tag IDs</label>
           <p class="muted">Display only — detection and the saved data
           are unaffected.</p>
+          <p class="muted" id="marker-legend">Markers: green dot = tag read,
+          magenta dot = classifier read, blue dot = YOLO fill,
+          green ring = predicted.</p>
         </fieldset>
       </div>
-    </section>
-
-    <section class="panel">
-      <h2>Counters</h2>
-      <dl id="counters"></dl>
-      <p id="output-path" class="muted"></p>
-      <p id="still-recording" class="warn" hidden></p>
-    </section>
-
-    <section class="panel">
-      <h2>Parameters</h2>
-      <p id="params-lock-banner" class="warn" hidden>
-        Locked while a saving session runs — changing a parameter mid-run
-        makes the data non-uniform.
-        <button id="unlock-btn">Unlock anyway</button>
-      </p>
-      <p id="rebuild-error" class="warn" hidden></p>
-      <div class="row" id="preset-buttons"></div>
-      <div id="params-panel"></div>
-      <p id="rebuild-indicator" class="muted" hidden>rebuilding decoder…</p>
     </section>
 
     <section class="panel">
@@ -114,6 +124,68 @@
       </div>
       <p id="recording-warning" class="warn" hidden></p>
     </section>
+    </div>
+
+    <div class="col">
+    <section class="panel">
+      <h2>Counters</h2>
+      <dl id="counters"></dl>
+      <p id="output-path" class="muted"></p>
+      <p id="still-recording" class="warn" hidden></p>
+      <p id="clf-line" class="muted" hidden></p>
+      <div id="tags-box" hidden>
+        <h3>Tags</h3>
+        <p id="tags-seen"></p>
+        <p id="tags-missing" class="muted"></p>
+        <ul id="tags-admitted"></ul>
+      </div>
+    </section>
+
+    <section class="panel" id="alert-panel">
+      <h2>Zone alert <span id="alert-state" class="badge">off</span></h2>
+      <label>Shape
+        <select id="alert-shape">
+          <option value="rect">rectangle (2 corners)</option>
+          <option value="ellipse">ellipse (4+ points on its edge)</option>
+          <option value="polygon">polygon (3+ points)</option>
+        </select>
+      </label>
+      <div class="row">
+        <button id="alert-draw-btn" type="button">Draw zone</button>
+        <button id="alert-close-btn" type="button">Finish shape</button>
+        <button id="alert-clear-btn" type="button">Clear zone</button>
+      </div>
+      <p id="alert-drawing" class="muted"></p>
+      <label><input type="checkbox" id="alert-enabled"> Alert enabled</label>
+      <label>Slack channel <input type="text" id="alert-channel" placeholder="#channel"></label>
+      <label title="How long a tag must stay in the zone before the Slack message">Time in zone (s) <input type="number" id="alert-dwell" min="0.1" max="3600" step="0.1"></label>
+      <label>Re-arm
+        <select id="alert-rearm">
+          <option value="manual">manual</option>
+          <option value="auto">auto</option>
+        </select>
+      </label>
+      <label>Empty for (s) before auto re-arm
+        <input type="number" id="alert-rearm-empty" min="1" max="86400" step="1"></label>
+      <label>Tag ids to watch (empty = all)
+        <input type="text" id="alert-ids" placeholder="e.g. 12, 67, 10-12"></label>
+      <label>Min box confidence to count a fill
+        <input type="number" id="alert-fill-min-conf" min="0" max="1" step="0.05"></label>
+      <label>Box confidence that keeps the zone occupied
+        <input type="number" id="alert-rearm-box-conf" min="0" max="1" step="0.05"></label>
+      <div class="row">
+        <button id="alert-rearm-btn" type="button">Re-arm</button>
+      </div>
+      <label>Zone file (path on the yoto machine)
+        <input type="text" id="alert-file" placeholder="/path/zone.json"></label>
+      <div class="row">
+        <button id="alert-save-btn" type="button">Save</button>
+        <button id="alert-load-btn" type="button">Load</button>
+      </div>
+      <p id="alert-slack" class="muted"></p>
+      <ul id="alert-events"></ul>
+    </section>
+    </div>
   </main>
 
   <script src="/static/app.js"></script>

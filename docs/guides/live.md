@@ -95,8 +95,14 @@ are grouped by what they cost:
   rejects, the rebuild fails instead and the panel shows the error;
   tracking keeps using the previous decoder, so the values shown on
   screen are then not the values actually in effect.
-- **Restart required** — the YOLO weights and the tag family. Shown
-  read-only.
+- **Tag family** — a menu of every family the decoder knows. Picking
+  one builds a new decoder the same way. If `max_tag_id` was still the
+  old family's default (239 for `tag36ARTag`, 999 for the others), it
+  moves to the new family's default too; a value you set yourself is
+  kept. A change during a saved run is logged like any other mid-run
+  edit, and the pickle records the family in use when the session
+  started.
+- **Restart required** — the YOLO weights. Shown read-only.
 
 Buttons at the top of the panel switch the whole enhancement chain at
 once. **IR MODE** applies the infrared preset — the same values
@@ -105,6 +111,35 @@ chain back as yoto ships it. Either is applied whole or not at all, so
 leaving IR mode cannot leave part of the chain in IR. Both stop at the
 chain: the YOLO thresholds, the tag ceiling and the silenced IDs are
 your experiment's settings and neither button touches them.
+
+### Parameter files
+
+Both **Save** buttons (parameters and zone) and both **Load** buttons
+open the desktop's file dialog on the yoto machine, starting from the
+path in the box. From another machine, or one with no desktop, the
+typed path is used as it is.
+
+**Save** (under the preset buttons) writes every parameter in the panel to
+a JSON file on the yoto machine: the YOLO thresholds, the tag ceiling and
+silenced IDs, the whole enhancement chain, the decoder settings, the tag
+family, the position-estimate settings and the YOLO weights path.
+
+**Load** applies such a file, or any AprilTag preset file (the same
+files `--apriltag-preset` takes, an Optuna `best_params_*.json`
+included). It is all or nothing: one unknown or out-of-range value
+refuses the whole file and nothing changes. The one exception is the
+YOLO weights, which a running process cannot swap. Different weights in
+the file are named on the page and left as they are.
+
+To start with a saved file:
+
+```bash
+yoto live /path/to/recording --params-file ~/rigs/lat3_params.json
+```
+
+The file is applied on top of the other flags, so its values win, and it
+can set the YOLO weights too. A bad file stops `yoto live` before a
+camera is opened.
 
 Clearing a numeric field, or typing something it will not accept, sends
 nothing and puts the previous value back.
@@ -252,6 +287,10 @@ or stored in the output pickle.
 | `--bayer CODE` | `BayerBG2BGR` | Bayer conversion for the raw stream; `none` to skip |
 | `--flush-interval SEC` | `30` | how much a crash can cost you |
 | `--status-every N` | `30` | status-line cadence, in frames |
+| `--tag-classifier MODEL.PT` | off | read every YOLO box with the tag classifier (see above) |
+| `--tag-classifier-tta BOOL` | the checkpoint's | average the classifier over four rotations |
+| `--nb-tags N` | not given | number of tags in the experiment (see above) |
+| `--status-lines N` | `5` | status lines kept on the terminal, redrawn in place; other messages are never erased. `0`, or output to a file, prints every line |
 | `--max-frames N` | unlimited | stop after N frames |
 | `--max-duration SEC` | unlimited | stop after SEC seconds |
 | `--api-key-file PATH` | see above | `host key` file |
@@ -303,27 +342,37 @@ A tag that flickers would otherwise switch a closed loop on and off at
 frame rate, so `yoto live` keeps a position estimate per tag. When a tag
 fails to decode it is first matched to a nearby undecoded YOLO box — the
 ant was seen, its barcode was not read — and only extrapolated from its
-recent velocity when no box is there. The view draws the three cases
-differently: a filled position takes the YOLO box colour, a predicted one
-is a hollow marker, and neither gets a quad.
+recent velocity when no box is there. The view draws the cases
+differently: a filled position takes the YOLO box colour, a classifier
+read is magenta, a predicted one is a hollow marker, and none gets a quad.
+
+The fill is `clean`'s own motion fill (the default clean since 1.2.0), run
+forward one frame at a time — the same code, so a fix to `clean`'s fill
+reaches live too. Each tag is followed with a position and a velocity;
+the search is centred on where the tag should be now, grows with frames
+unseen and with speed, is longer ahead of the ant than behind once its
+body heading is known, and a box sitting on another tag's spot is never
+taken. What `clean` does with later frames (the backward pass, closing
+gaps) cannot run live. Each ant's tag-to-body angle is learned from its
+own decodes as the session runs.
 
 The knobs are in the parameter panel beside the detection settings and
 can be changed while a session runs. They can also be set at launch with
-a matching `--track-*` flag (`--track-horizon-s`, `--track-window`,
-`--track-max-speed`, `--track-fill`, `--track-fill-multiplier`,
-`--track-fill-max-chain`, `--track-fill-max-drift`), so values picked
-with `yoto replay` can be handed straight to `yoto live` instead of
-retyped into the panel by hand:
+a matching flag (`--track-horizon-s`, `--track-max-speed`, `--track-fill`,
+`--no-interpolation`), so values picked with `yoto replay` can be handed
+straight to `yoto live`:
 
 | Knob | What it does |
 | --- | --- |
-| `track_horizon_s` | How long a tag may be extrapolated before it counts as gone. |
-| `track_window` | How many recent decodes the velocity is fitted over. |
+| `track_horizon_s` | How long a tag with no box may be extrapolated before it counts as gone. |
 | `track_max_speed` | A ceiling on predicted speed, px/s, so one bad decode cannot throw a tag across the arena. |
 | `track_fill` | Whether to fill from undecoded boxes at all. |
-| `track_fill_multiplier` | Search radius as a multiple of the measured tag size. |
-| `track_fill_max_chain` | How many frames in a row may be filled. |
-| `track_fill_max_drift` | How far a run of fills may travel from the last real decode, in tag widths. |
+| `no_interpolation` | Report only what was decoded on the frame itself. |
+
+The old fill's knobs (`--track-window`, `--track-fill-multiplier`,
+`--track-fill-max-chain`, `--track-fill-max-drift`) are gone: the flags
+are still accepted and ignored with a note, and a parameter file that
+holds them still loads.
 
 Pick the values from your own recordings rather than from the defaults:
 
@@ -344,3 +393,161 @@ it actually ran with, not the defaults; passing a flag overrides that
 recording's value, for exactly the value being tuned. The line printed
 at the top of every replay says which of the two — flag or recording —
 each knob came from.
+
+## Tag classifier
+
+`--tag-classifier MODEL.PT` runs the tag classifier on every YOLO box, on
+each frame's own pixels (no neighbouring frames). It needs the classifier
+trained for the session's tag family: live refuses to start when the two
+differ, and turns the classifier's reads and checks off if the family is
+changed from the page. It runs on the GPU when there is one, otherwise on
+the CPU (about 2 ms a frame on a GPU, 30 ms on a CPU, for 24 boxes with
+rotation averaging).
+
+```bash
+yoto live motif://host/serial --tag-family tag36h11 \
+    --tag-classifier /path/to/tag_classifier.pt --nb-tags 40
+```
+
+What it does:
+
+- **Reads boxes AprilTag missed.** A box the classifier reads as tag X
+  with a confidence at or above the cut-off gives X a position, shown in
+  magenta, and counts toward the zone alert's time in zone like a decode.
+  Only if X was decoded at least once this session (or admitted, below),
+  X was not decoded on that frame, no other box on the frame is read as X,
+  no other box is right next to it, and the box is within reach of where
+  X was last seen.
+- **Checks the fills.** A box the classifier confidently reads as another
+  tag is never filled with X.
+- **Saves its output.** Every box's answer is added to the `_yolo`
+  sidecar and its logits are written as `_clf_logits.npz`, in the format
+  `detect --tag-classifier` writes, so `clean` uses them on a live session
+  as it does after `detect`.
+
+The cut-off starts at the value the classifier was calibrated with
+(`threshold_99`, stored in the checkpoint) and can be changed in the
+panel (`clf_min_conf`). Higher means fewer reads and fewer mistakes.
+`clf_reads` and `clf_veto` switch the reads and the checks off; the
+output is still saved.
+
+The page shows, on the boxes AprilTag did read, how often the classifier
+names the same tag and how often a **different** one, above the cut-off.
+That second number is the classifier's error rate on these pixels; the
+terminal status line shows it too (`clf other-id 0.13%`).
+
+### Number of tags, and tags AprilTag never decodes
+
+`--nb-tags N` (or **number of tags** in the panel) gives the number of
+tags in the experiment. The page then shows "Tags seen: 26 / 40" and the
+tags not seen for a minute. While fewer than N tags are known, every
+30 s live checks whether a tag outside the colony is read consistently by
+the classifier — enough legible reads, almost never in two places at
+once, never moving too fast (`clean`'s own test). Up to the missing
+number pass, even with no AprilTag decode at all. An admitted tag is
+announced in the terminal and listed on the page with a **Remove**
+button. Without a number of tags nothing is admitted.
+
+`--allowed-ids` does not restrict live's classifier; the colony rule above
+does that job.
+
+## Zone alert (Slack)
+
+`yoto live` can send a Slack message when the first tagged ant has stayed
+inside a zone of the image for a few seconds — so you hear about it
+without watching the page.
+
+### One-time Slack setup
+
+1. In your Slack app, under **OAuth & Permissions**, give the bot the
+   `chat:write` scope and copy the **Bot User OAuth Token** (`xoxb-…`).
+   Not the client secret, signing secret or verification token.
+2. Save it on the machine running yoto, readable by you only:
+
+    ```bash
+    mkdir -p ~/.config/yoto
+    nano ~/.config/yoto/slack.txt     # paste the token, nothing else
+    chmod 600 ~/.config/yoto/slack.txt
+    ```
+
+3. Invite the bot to the channel (`/invite @your-app` in the channel).
+
+The token is never printed, logged, saved with the tracking data or shown
+on the page. Another file can be named with `--slack-token-file`.
+
+### Drawing the zone and switching it on
+
+Start a session so the page knows the image size, then in the **Zone
+alert** panel pick a shape and press **Draw zone**:
+
+- **rectangle**: click two opposite corners;
+- **ellipse / circle**: click at least four points around its edge, then
+  **Finish shape**. An upright ellipse is fitted through them (exactly
+  through four; a best fit through more), so for a round chamber click
+  points spread all the way round;
+- **polygon**: click at least three corners, then **Finish shape**.
+
+Each click is marked on the video as you go, with the outline so far.
+The finished zone is outlined in yellow on the video. Set the channel (the alert refuses to switch
+on without one), tick **Alert enabled**, and the alert is armed. Every new
+session starts armed. **Save** writes the zone and every
+setting to a JSON file (never the token); **Load** reads one back, and
+`--alert-file PATH` loads one at start — which also switches the alert
+on, for headless runs. A file drawn on a different image size is
+refused, not stretched.
+
+### When a message is sent
+
+Per tag, a timer runs while the tag is inside the zone. A frame where the
+tag was **read**, or **filled from a YOLO box confidently** (the box was
+the only candidate for that tag and that tag the only candidate for the
+box, and the box is at least `fill_min_conf` confident), adds its time. A
+frame where the position is only **predicted**, or filled from a weak or
+ambiguous box, pauses the timer without resetting it, so a short
+occlusion costs nothing — but a prediction alone can never trigger. Leaving
+the zone, or the estimator giving the tag up, resets it. The first tag
+to stay in the zone for **Time in zone (s)** (`dwell_s`) sends one message, and the alert is then
+**fired** until it is re-armed:
+
+- `manual` (default): the **Re-arm** button on the page;
+- `auto`: once the zone has been empty for `rearm_empty_s`. "Empty" means
+  no tag inside *and* no YOLO box of at least `rearm_box_conf` inside — an
+  ant can sit in the zone unread for a long time, and without the box
+  rule the alert would re-arm under it and send a second message about
+  the same ant.
+
+| Setting | Flag | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `--alert` | off (on with `--alert-file`) | The whole feature. |
+| `channel` | `--alert-channel` | `#yoto-alerts` | The bot must be invited to it. |
+| `dwell_s` | `--alert-time-in-zone` | 2.0 | **Time in zone (s)** on the page: seconds a tag must stay in the zone before the message. `--alert-dwell` still works. |
+| `rearm` | `--alert-rearm` | `manual` | `manual` or `auto`. |
+| `rearm_empty_s` | `--alert-rearm-empty` | 30.0 | Empty-zone seconds before an auto re-arm. |
+| `ids` | `--alert-ids` | any tag | Watch list, e.g. `12, 67, 100-110`; other tags are ignored. |
+| `fill_min_conf` | `--alert-fill-min-conf` | 0.5 | Box confidence for a fill to count. |
+| `rearm_box_conf` | `--alert-rearm-box-conf` | 0.3 | Box confidence that keeps the zone occupied. |
+
+Alert settings are never locked during a recording: they change what is
+reported, not what is tracked.
+
+```bash
+# Headless, with a zone saved from the page earlier.
+yoto live motif://os-motif05/40264049 --serve False \
+    --alert-file ~/zones/lat3_bottom_left.json --alert-channel '#yoto-alerts'
+```
+
+The message names the tag, how long it was in the zone, the recording,
+the frame and the time, and whether the tag was read or filled. A
+replayed recording alerts too, marked `[REPLAY]` and stamped with the
+time in the recording, so a test on an old video is never mistaken for a
+live event. Every message and re-arm is appended to `<stem>_alerts.csv`
+beside the tracking pickle when tracking is saved, and the last ones are
+listed on the page.
+
+Slack never slows tracking down: messages are posted from a background
+thread, retried on network errors and rate limits, and dropped after
+five minutes. A missing or wrong token, a channel the bot is not in, or
+no network shows on the page (and once in the terminal at start); the
+session keeps running. A channel problem only costs that one message —
+invite the bot and the next alert goes through; without network at
+start the alert keeps trying rather than giving up.

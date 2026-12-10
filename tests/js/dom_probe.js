@@ -10,12 +10,22 @@ const DIALOG = process.argv[4] || "ok";
 // "recording" reports a rolling recording with a known elapsed time,
 // so the page's clock can be checked rather than assumed.
 const STATUS = process.argv[5] || "idle";
+// "zone" makes the probe click the video twice after the control, at
+// offsets that must map to full-resolution pixels (client 400x200 shown,
+// 1600x800 real).  "zonefs" is the same picture letterboxed in a 400x400
+// fullscreen box (object-fit: contain): 100 px bars above and below.
+// "family" picks tag25h9 in the tag-family menu instead of clicking.
+// "ellipse" clicks the video four times after the control (Draw zone),
+// records the overlay, then presses Finish shape.
+const SCRIPT = process.argv[6] || "";
 
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
 const htmlIds = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
 
 const missing = [];
 const created = [];
+// Every created element with its tag, so a menu can be found and used.
+const createdEls = [];
 const fetches = [];
 // Which element the page put fullscreen, so the button can be checked
 // rather than assumed.
@@ -30,7 +40,11 @@ function makeEl(id) {
     dataset: {},
     classList: { add() {}, remove() {}, contains: () => false },
     children: [],
-    value: "",
+    value: (id === "alert-file" || id === "params-file") && SCRIPT !== "nopath"
+      ? "/tmp/zone.json"
+      : id === "alert-shape" ? (SCRIPT === "ellipse" ? "ellipse" : "rect") : "",
+    clientWidth: id === "video" ? 400 : 0,
+    clientHeight: id === "video" ? (SCRIPT === "zonefs" ? 400 : 200) : 0,
     checked: true,
     hidden: true,
     disabled: false,
@@ -62,7 +76,23 @@ global.document = {
   },
   createElement: (tag) => {
     created.push(tag);
-    return makeEl("created");
+    const el = makeEl("created");
+    // A <select>'s children is an HTMLCollection in a browser: indexable,
+    // iterable, but with no .some/.map. Mirror that so array calls on it
+    // fail here and not only in the browser.
+    if (tag === "select") {
+      const kids = [];
+      el.appendChild = (c) => { kids.push(c); };
+      Object.defineProperty(el, "children", {
+        get: () => {
+          const coll = { length: kids.length, [Symbol.iterator]: () => kids[Symbol.iterator]() };
+          kids.forEach((k, i) => { coll[i] = k; });
+          return coll;
+        },
+      });
+    }
+    createdEls.push({ tag, el });
+    return el;
   },
   // Without this the row builder threw on its first row and every
   // "the script is clean" result below it was worthless.
@@ -74,10 +104,33 @@ Object.defineProperty(document, "fullscreenElement", {
   get: () => (fullscreenEl ? cache.get(fullscreenEl) : null),
 });
 global.fetch = async (url, opts) => {
-  fetches.push({ url, method: (opts && opts.method) || "GET" });
+  fetches.push({
+    url,
+    method: (opts && opts.method) || "GET",
+    body: opts && opts.body ? JSON.parse(opts.body) : null,
+  });
+  if (url.startsWith("/api/alert")) {
+    return { ok: true, status: 200, statusText: "OK", json: async () => ({
+      settings: { enabled: false, dwell_s: 2, rearm: "manual", rearm_empty_s: 30,
+                  fill_min_conf: 0.5, rearm_box_conf: 0.3, ids: "12, 67", channel: "#x" },
+      zone: null, image_size: [1600, 800], state: "off", timers: [],
+      slack: { state: "ok", problem: null, sent: 0, failed: 0, last_error: null, pending: 0 },
+      events: [{ utc: "2026-12-07T10:00:00Z", frame: 5, event: "fire", tag: "12",
+                 seconds: 2.0, source: "decoded", slack: "sent" }],
+      replay: false,
+    }) };
+  }
   if (url.startsWith("/api/params/presets")) {
     return { ok: true, status: 200, statusText: "OK",
              json: async () => ({ presets: ["default", "ir"] }) };
+  }
+  if (url.startsWith("/api/files/dialog")) {
+    if (DIALOG === "fail") {
+      return { ok: false, status: 409, statusText: "Conflict",
+               json: async () => ({ detail: "No desktop here." }) };
+    }
+    return { ok: true, status: 200, statusText: "OK",
+             json: async () => ({ path: "/chosen/file.json", cancelled: false }) };
   }
   if (url.startsWith("/api/folders/dialog")) {
     if (DIALOG === "fail") {
@@ -110,7 +163,9 @@ global.fetch = async (url, opts) => {
             silence_ids: { value: [12, 45], tier: 1, range: [null, null], kind: "list", odd: false, editable: true, group: "Finding tags (YOLO)", label: "silence_ids" },
             decimate: { value: 1.5, tier: 2, range: [1, 8], kind: "float", odd: false, editable: true, group: "Reading tags (AprilTag)", label: "decimate" },
             track_fill: { value: true, tier: 1, range: [null, null], kind: "bool", odd: false, editable: true, group: "Position estimate", label: "fill gaps from YOLO boxes" },
-            tag_family: { value: "tag36ARTag", tier: 3, range: [null, null], kind: "str", odd: false, editable: false, group: "Needs a restart", label: "tag_family" },
+            tag_family: { value: "tag36ARTag", tier: 2, range: [null, null], kind: "str", odd: false, editable: true, group: "Reading tags (AprilTag)", label: "tag_family", choices: ["tag36ARTag", "tag25h9"] },
+            yolo_weights: { value: "/w/best.pt", tier: 3, range: [null, null], kind: "str", odd: false, editable: false, group: "Needs a restart", label: "yolo_weights" },
+            nb_tags: { value: 40, tier: 1, range: [1, 10000], kind: "int", odd: false, editable: true, group: "Position estimate", label: "number of tags (optional)", optional: true },
             mystery: { value: 1, tier: 9, range: [null, null], kind: "int", odd: false, editable: true, group: "Nowhere the server declared", label: "mystery" },
           },
           rebuild: { rebuilding: false, errors: 0, last_error: null },
@@ -122,7 +177,15 @@ global.fetch = async (url, opts) => {
           recording_codec: STATUS === "recording" ? "highres-hq-fast" : null,
           recording_elapsed: STATUS === "recording" ? 3661 : null,
           recording_without_tracking: false,
-          detector_rebuilding: false, last_error: null }
+          detector_rebuilding: false, last_error: null,
+          classifier: STATUS === "tags"
+            ? { n: 2000, same: 0.998, other: 0.0013, cutoff: 0.509, family: "tag36h11",
+                family_ok: true, device: "GPU" }
+            : null,
+          tags: STATUS === "tags"
+            ? { seen: 26, nb_tags: 40, missing: [12, 30],
+                admitted: [{ tag_id: 126, reads: 52 }] }
+            : null }
       : { sources: [] };
   return { ok: true, status: 200, statusText: "OK", json: async () => body };
 };
@@ -173,6 +236,58 @@ try {
   result.paramTitles = panel ? panel.children.map((c) => c.title) : [];
   const idle = document.getElementById("video-idle");
   result.videoIdleHidden = idle ? idle.hidden : null;
+  const clfLine = document.getElementById("clf-line");
+  result.clfLine = clfLine ? clfLine.textContent : null;
+  result.clfHidden = clfLine ? clfLine.hidden : null;
+  const seen = document.getElementById("tags-seen");
+  result.tagsSeen = seen ? seen.textContent : null;
+  const missingEl = document.getElementById("tags-missing");
+  result.tagsMissing = missingEl ? missingEl.textContent : null;
+  if (SCRIPT === "clearnb") {
+    const nb = createdEls.find(({ el }) => el.dataset.param === "nb_tags");
+    result.nbFound = !!nb;
+    fetches.length = 0;
+    if (nb) {
+      nb.el.value = "";
+      await nb.el.dispatch("change");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    result.requests = fetches;
+    result.errorLine = document.getElementById("error").textContent;
+    process.stdout.write(JSON.stringify(result));
+    return;
+  }
+  if (SCRIPT === "admitted") {
+    const remove = createdEls.find(
+      ({ tag, el }) => tag === "button" && el.dataset.tag === "126"
+    );
+    result.removeFound = !!remove;
+    fetches.length = 0;
+    if (remove) {
+      await remove.el.dispatch("click");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    result.requests = fetches;
+    process.stdout.write(JSON.stringify(result));
+    return;
+  }
+  if (SCRIPT === "family") {
+    const menu = createdEls.find(
+      ({ tag, el }) =>
+        tag === "select" && Array.from(el.children).some((o) => o.value === "tag25h9")
+    );
+    result.menuValue = menu ? menu.el.value : null;
+    result.menuOptions = menu ? Array.from(menu.el.children).map((o) => o.value) : [];
+    fetches.length = 0;
+    if (menu) {
+      menu.el.value = "tag25h9";
+      await menu.el.dispatch("change");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    result.requests = fetches;
+    process.stdout.write(JSON.stringify(result));
+    return;
+  }
   const btn = document.getElementById(CLICK);
   result.found = !!btn;
   if (btn) {
@@ -183,6 +298,23 @@ try {
       await new Promise((r) => setTimeout(r, 50));
     } catch (err) {
       result.clickError = err.message;
+    }
+    if (SCRIPT === "ellipse") {
+      const video = document.getElementById("video");
+      for (const [x, y] of [[100, 20], [180, 100], [100, 180], [20, 100]]) {
+        await video.dispatch("click", { offsetX: x, offsetY: y / 2 });
+      }
+      result.overlay = document.getElementById("zone-overlay").innerHTML;
+      result.hint = document.getElementById("alert-drawing").textContent;
+      await document.getElementById("alert-close-btn").dispatch("click");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (SCRIPT === "zone" || SCRIPT === "zonefs") {
+      const video = document.getElementById("video");
+      const dy = SCRIPT === "zonefs" ? 100 : 0;
+      await video.dispatch("click", { offsetX: 50, offsetY: 25 + dy });
+      await video.dispatch("click", { offsetX: 150, offsetY: 75 + dy });
+      await new Promise((r) => setTimeout(r, 50));
     }
     result.requests = fetches;
     const out2 = document.getElementById("output-dir");

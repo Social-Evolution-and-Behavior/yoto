@@ -53,6 +53,23 @@ DEFAULT_MAX_TAG_OFFSET_RATIO: float = 0.6
 #: Default AprilTag family (Social Evolution & Behavior fork).
 DEFAULT_TAG_FAMILY: str = "tag36ARTag"
 
+#: Every family the bundled AprilTag decoder (the LSEB fork) accepts, as it
+#: lists them itself when given an unknown name.  The live page offers
+#: these as a menu.
+APRILTAG_FAMILIES: tuple[str, ...] = (
+    "tag36ARTag",
+    "tag36h11",
+    "tag36h10",
+    "tag25h9",
+    "tag16h5",
+    "tagCircle21h7",
+    "tagCircle49h12",
+    "tagStandard41h12",
+    "tagStandard52h13",
+    "tagCustom48h12",
+    "tagBCH64",
+)
+
 #: Maximum Hamming-distance correction allowed during decoding.
 DEFAULT_MAX_HAMMING: int = 3
 
@@ -796,3 +813,83 @@ INTERP_SPEED_SIDES: float = 2.0
 #: ... or the line passes within this many tag sides of another tag (two
 #: tags on one spot is one ant carrying two ids).
 SAME_SPOT_SIDES: float = 0.5
+
+# ---------------------------------------------------------------------------
+# yoto live: zone alert (Slack)
+# ---------------------------------------------------------------------------
+#: Seconds of counted presence in the zone before the alert fires (x).
+LIVE_ALERT_DWELL_S: float = 2.0
+#: "manual" (a button re-arms) or "auto" (re-arm once the zone is empty).
+LIVE_ALERT_REARM: str = "manual"
+LIVE_ALERT_REARM_CHOICES: tuple[str, ...] = ("manual", "auto")
+#: Seconds the zone must stay empty before an automatic re-arm (y).
+LIVE_ALERT_REARM_EMPTY_S: float = 30.0
+#: A YOLO fill counts toward the dwell only if unambiguous and its box is at
+#: least this confident (0.55% disputed vs 1.9% without, tk_36h11_04_test).
+LIVE_ALERT_FILL_MIN_CONF: float = 0.5
+#: For automatic re-arm, a YOLO box at least this confident inside the zone
+#: keeps it occupied: an ant can sit there unread (LAT3 raid: 48 s).
+LIVE_ALERT_REARM_BOX_CONF: float = 0.3
+#: Longest frame interval counted toward the dwell, so a stalled feed cannot
+#: add one lump of time.
+LIVE_ALERT_MAX_STEP_S: float = 0.5
+#: Bot User OAuth Token (xoxb-), scope chat:write.  A secret.
+LIVE_ALERT_TOKEN_FILE: str = "~/.config/yoto/slack.txt"
+#: Seconds a closing session waits for unsent messages.
+LIVE_ALERT_DRAIN_S: float = 3.0
+#: Consecutive failures after which the alert sink switches itself off.
+LIVE_ALERT_MAX_ERRORS: int = 50
+#: Slack allows about one message per second per channel.
+LIVE_ALERT_SLACK_MIN_INTERVAL_S: float = 1.0
+#: A message still unsent after this many seconds of retrying is dropped.
+LIVE_ALERT_SLACK_GIVE_UP_S: float = 300.0
+#: Recent alert events kept for the page.
+LIVE_ALERT_EVENTS_KEPT: int = 20
+#: Zone outline on the live stream: BGR yellow, thickness in stream pixels.
+LIVE_ALERT_ZONE_COLOR: tuple[int, int, int] = (0, 215, 255)
+LIVE_ALERT_ZONE_THICKNESS: int = 2
+#: A frame timestamp above this (2001-09-09) is an epoch time, not seconds
+#: since the start of a video (replayed Motif recordings carry epoch times).
+LIVE_ALERT_EPOCH_LIKE_S: float = 1e9
+#: Largest id range one watch-list entry may span (``0-9999``): a typo like
+#: ``1-1000000000`` must be refused, not expanded.
+LIVE_ALERT_MAX_ID_RANGE: int = 10000
+
+#: Version written into a live parameter file (``yoto live --params-file``,
+#: Save in the Parameters panel).  A newer file is refused, not misread.
+LIVE_PARAMS_FILE_VERSION: int = 1
+#: Fewest points clicked around an ellipse zone's edge: an upright ellipse
+#: has four unknowns (centre and two radii), so four fixes it exactly.
+LIVE_ALERT_ELLIPSE_MIN_POINTS: int = 4
+#: Slack channel the zone alert posts to unless another is set on the page,
+#: with ``--alert-channel`` or in a zone file.
+LIVE_ALERT_CHANNEL: str = "#yoto-alerts"
+
+#: Live status lines kept on the terminal, redrawn in place (``yoto live
+#: --status-lines``).  0 prints every line.
+LIVE_STATUS_TAIL_LINES: int = 5
+
+# --- yoto live: tag classifier and position estimate -----------------------
+#: Classifier cut-off when a checkpoint carries no calibrated ``threshold_99``
+#: (the shipped tag36ARTag model's value).
+LIVE_CLF_MIN_CONF: float = 0.6646
+#: Decoded boxes the agreement meter averages over.
+LIVE_CLF_AGREE_WINDOW: int = 2000
+#: Seconds between two refits of the per-tag glue offset (body heading).
+LIVE_HEADING_REFIT_S: float = 30.0
+#: Decodes kept per tag for that refit.
+LIVE_HEADING_HISTORY: int = 3000
+#: Seconds between two admission checks (needs a number of tags).
+LIVE_CLF_ADMIT_EVERY_S: float = 30.0
+#: Seconds of classifier reads kept to score an id for admission.
+LIVE_CLF_ADMIT_WINDOW_S: float = 1800.0
+#: Fewest legible reads that may admit an id AprilTag has not decoded.
+LIVE_CLF_ADMIT_MIN_READS: int = 40
+#: A colony tag unseen this long is listed as missing on the page.
+LIVE_TAG_MISSING_S: float = 60.0
+#: Live view: marker colour (BGR) of a position read by the tag classifier.
+VIEW_COLOR_CLASSIFIED: tuple[int, int, int] = (255, 0, 255)
+#: AprilTag decodes a tag needs before it counts as a colony member in live
+#: (classifier reads, tags seen).  A one-off misdecode stays out: on LAT3
+#: video 000003 the 8 misdecoded ids had 1-2 decodes, real tags thousands.
+LIVE_COLONY_MIN_DECODES: int = 10

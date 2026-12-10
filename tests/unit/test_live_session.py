@@ -506,3 +506,32 @@ def test_should_stop_is_polled_even_when_no_frames_arrive():
     assert done.wait(timeout=10.0), "the session never noticed and hung"
     assert stats["out"].processed == 0
     assert len(polls) >= 2
+
+
+def test_status_line_suffix_is_appended_and_never_fatal():
+    lines = []
+    run_live_session(
+        _FakeSource(),
+        _detect_ok,
+        [],
+        max_frames=4,
+        status_every=2,
+        status_line=lines.append,
+        status_suffix=lambda: " | clf other-id 0.13% | tags 26/40",
+    )
+    assert lines[0].endswith(" | clf other-id 0.13% | tags 26/40")
+
+    def boom():
+        raise RuntimeError("no")
+
+    lines.clear()
+    stats = run_live_session(
+        _FakeSource(),
+        _detect_ok,
+        [],
+        max_frames=4,
+        status_every=2,
+        status_line=lines.append,
+        status_suffix=boom,
+    )
+    assert stats.processed == 4 and lines

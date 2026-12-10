@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from yoto import cli
 
 
@@ -603,7 +605,7 @@ def _fake_session_manager(status):
     """
 
     class _FakeManager:
-        def __init__(self, args, view=None, params=None):
+        def __init__(self, args, view=None, params=None, alert=None):
             pass
 
         def start(self, spec):
@@ -695,7 +697,7 @@ def _wait_recorder():
     calls: list[dict] = []
 
     class _Recorder:
-        def __init__(self, args, view=None, params=None):
+        def __init__(self, args, view=None, params=None, alert=None):
             self.on_output = None
 
         def start(self, spec):
@@ -806,7 +808,7 @@ def test_served_path_prints_where_the_data_goes(monkeypatch, capsys):
     # The headless path prints this; on the served path it used to reach
     # only the manager, so a terminal operator could not see it.
     class _Announcer:
-        def __init__(self, args, view=None, params=None):
+        def __init__(self, args, view=None, params=None, alert=None):
             self.on_output = None
 
         def start(self, spec):
@@ -960,3 +962,294 @@ def test_an_explicit_port_is_taken_literally():
     # a view they did not ask for; only the unspecified case searches.
     args = cli.build_parser().parse_args(["live", "0", "--port", "9123"])
     assert args.port == 9123
+
+
+def test_live_parser_has_alert_flags_with_defaults():
+    from yoto import cli
+    from yoto.constants import (
+        LIVE_ALERT_DWELL_S,
+        LIVE_ALERT_REARM,
+        LIVE_ALERT_TOKEN_FILE,
+    )
+
+    args = cli.build_parser().parse_args(["live", "0"])
+    assert args.alert is None  # off, unless --alert-file is given
+    assert args.alert_file is None
+    assert args.slack_token_file == LIVE_ALERT_TOKEN_FILE
+    assert args.alert_dwell is None  # unset: the controller default applies
+    assert LIVE_ALERT_DWELL_S == 2.0 and LIVE_ALERT_REARM == "manual"
+
+
+def test_alert_controller_from_flags(tmp_path):
+    from yoto import cli
+
+    args = cli.build_parser().parse_args(
+        [
+            "live",
+            "0",
+            "--slack-token-file",
+            str(tmp_path / "missing.txt"),
+            "--alert-channel",
+            "#ants",
+            "--alert-dwell",
+            "3.5",
+            "--alert-ids",
+            "12, 67",
+            "--alert-rearm",
+            "auto",
+        ]
+    )
+    alert = cli._build_alert_controller(args)
+    s = alert.describe()["settings"]
+    assert s["enabled"] is False
+    assert s["channel"] == "#ants" and s["dwell_s"] == 3.5 and s["rearm"] == "auto"
+    assert "12" in s["ids"] and "67" in s["ids"]
+
+
+def test_alert_file_then_flags_win(tmp_path):
+    import json
+
+    from yoto import cli
+
+    f = tmp_path / "zone.json"
+    f.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "image_size": [100, 100],
+                "zone": {"shape": "rect", "points": [[0, 0], [10, 10]]},
+                "settings": {"dwell_s": 9.0, "channel": "#file"},
+            }
+        )
+    )
+    args = cli.build_parser().parse_args(
+        [
+            "live",
+            "0",
+            "--slack-token-file",
+            str(tmp_path / "missing.txt"),
+            "--alert-file",
+            str(f),
+            "--alert-channel",
+            "#flag",
+        ]
+    )
+    d = cli._build_alert_controller(args).describe()
+    assert d["zone"]["shape"] == "rect"
+    assert d["settings"]["dwell_s"] == 9.0
+    assert d["settings"]["channel"] == "#flag"
+    # A file given on the command line means "alert with this": on.
+    assert d["settings"]["enabled"] is True
+
+
+def test_bad_alert_flag_is_a_clean_error(tmp_path, capsys):
+    from yoto import cli
+
+    args = cli.build_parser().parse_args(
+        ["live", "0", "--alert-ids", "12, x", "--slack-token-file", str(tmp_path / "t")]
+    )
+    with pytest.raises(SystemExit):
+        cli._build_alert_controller(args)
+    assert "x" in capsys.readouterr().out
+
+
+def test_an_enabled_alert_says_so_and_names_a_token_problem(tmp_path, capsys):
+    from yoto import cli
+
+    args = cli.build_parser().parse_args(
+        [
+            "live",
+            "0",
+            "--alert",
+            "True",
+            "--alert-channel",
+            "#ants",
+            "--slack-token-file",
+            str(tmp_path / "missing.txt"),
+        ]
+    )
+    cli._build_alert_controller(args).shutdown()
+    out = capsys.readouterr().out
+    assert "Zone alert on" in out and "#ants" in out
+    assert "Slack:" in out and "token" in out
+
+
+def test_params_file_sets_every_knob_including_family_and_weights(tmp_path):
+    import json
+
+    f = tmp_path / "p.json"
+    f.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "params": {
+                    "conf": 0.42,
+                    "tag_family": "tag36h11",
+                    "max_tag_id": 300,
+                    "yolo_weights": "/w/other.pt",
+                    "max_offset_ratio": None,
+                },
+            }
+        )
+    )
+    args = cli.build_parser().parse_args(
+        ["live", "0", "--conf", "0.1", "--params-file", str(f)]
+    )
+    params = cli._build_live_params(args)
+    assert params.snapshot().conf == 0.42  # the file wins over the flag
+    assert params.tag_family == "tag36h11"
+    assert params.snapshot().max_tag_id == 300
+    assert params.snapshot().max_offset_ratio == float("inf")
+    assert args.yoloweights == "/w/other.pt"
+    assert params.values()["yolo_weights"] == "/w/other.pt"
+    # A start-up file is the session's starting point, not a mid-run edit.
+    params.begin_session()
+    assert params.change_log() == [] and params.changed_midrun is False
+
+
+def test_a_bad_params_file_stops_live_before_a_camera_opens(tmp_path, capsys):
+    f = tmp_path / "p.json"
+    f.write_text('{"conf": 9}')
+    args = cli.build_parser().parse_args(
+        ["live", "0", "--serve", "False", "--params-file", str(f)]
+    )
+    with pytest.raises(SystemExit) as exc:
+        args.func(args)
+    assert exc.value.code == 1
+    assert "Error: parameters:" in capsys.readouterr().out
+
+
+# -- tag classifier ------------------------------------------------------------
+
+
+def test_live_tag_classifier_flags():
+    from yoto import cli
+
+    args = cli.build_parser().parse_args(["live", "0"])
+    assert args.tag_classifier is None and args.tag_classifier_tta is None
+    assert args.nb_tags is None
+    args = cli.build_parser().parse_args(
+        [
+            "live",
+            "0",
+            "--tag-classifier",
+            "m.pt",
+            "--tag-classifier-tta",
+            "False",
+            "--nb-tags",
+            "40",
+        ]
+    )
+    assert args.tag_classifier == "m.pt" and args.tag_classifier_tta is False
+    assert args.nb_tags == 40
+
+
+class _FakeClf:
+    family = "tag36ARTag"
+    threshold = 0.66
+    path = "m.pt"
+    on_gpu = False
+
+
+def test_live_refuses_family_mismatch():
+    from yoto import cli
+
+    msg = cli._live_classifier_problem(_FakeClf(), "tag36h11")
+    assert msg is not None and "tag36ARTag" in msg and "tag36h11" in msg
+    assert cli._live_classifier_problem(_FakeClf(), "tag36ARTag") is None
+
+
+def test_live_detect_fn_classifies_every_box(monkeypatch):
+    """The detect closure runs the classifier on the frame's yolo rows."""
+    import numpy as np
+
+    from yoto import cli
+    from yoto.live.sources import LiveFrame
+
+    calls = {}
+
+    class Clf(_FakeClf):
+        n_logits = 37
+
+        def classify(self, image, rows):
+            calls["n"] = len(rows)
+            for r in rows:
+                r["clf_tag_id"] = 3
+            return np.zeros((len(rows), 37), np.float16)
+
+        def record_agreement(self, rows, cutoff):
+            calls["cutoff"] = cutoff
+
+    class Boxes:
+        xyxy = type(
+            "T",
+            (),
+            {
+                "cpu": lambda s: type(
+                    "N",
+                    (),
+                    {"numpy": lambda s: np.array([[10.0, 10.0, 30.0, 30.0]] * 2)},
+                )()
+            },
+        )()
+        conf = type(
+            "T",
+            (),
+            {
+                "cpu": lambda s: type(
+                    "N", (), {"numpy": lambda s: np.array([0.9, 0.8])}
+                )()
+            },
+        )()
+
+    class Model:
+        def predict(self, **kw):
+            return [type("R", (), {"boxes": Boxes()})()]
+
+    args = cli.build_parser().parse_args(["live", "0", "--save-yolo", "False"])
+    args.live_classifier = Clf()
+    params = cli._build_live_params(args)
+    monkeypatch.setattr(cli, "_load_live_model", lambda a: Model())
+
+    class Holder:
+        def current(self):
+            return None
+
+    monkeypatch.setattr(
+        "yoto.detection._process_frame_cpu",
+        lambda *a, **k: (
+            [],
+            [],
+            [
+                {
+                    "frame": 0,
+                    "box_x1": 10.0,
+                    "box_y1": 10.0,
+                    "box_x2": 30.0,
+                    "box_y2": 30.0,
+                    "decoded": False,
+                    "save_yolo": k.get("save_yolo"),
+                }
+                for _ in range(2)
+            ],
+        ),
+    )
+    detect = cli._build_live_detect_fn(args, params, Holder())
+    res = detect(LiveFrame(np.zeros((40, 40, 3), np.uint8), 0, 0.0))
+    assert calls["n"] == 2 and res.clf_logits.shape == (2, 37)
+    assert all(r["save_yolo"] for r in res.yolo_rows)  # boxes forced on
+    assert calls["cutoff"] == params.snapshot().clf_min_conf
+    assert detect.classifier is args.live_classifier
+
+
+def test_removed_track_flags_are_accepted_and_ignored(capsys):
+    from yoto import cli
+
+    args = cli.build_parser().parse_args(
+        ["live", "0", "--track-fill-multiplier", "3", "--track-window", "4"]
+    )
+    params = cli._build_live_params(args)
+    out = capsys.readouterr().out
+    assert "--track-fill-multiplier is no longer used" in out
+    assert "--track-window is no longer used" in out
+    assert "track_window" not in params.values()

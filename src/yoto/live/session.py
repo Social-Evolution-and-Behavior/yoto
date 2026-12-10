@@ -167,6 +167,17 @@ def _capture_loop(
             backoff = min(backoff * 2, _BACKOFF_MAX)
 
 
+def _suffix(make: Callable[[], str] | None) -> str:
+    """Extra status-line text; never lets a failure reach the loop."""
+    if make is None:
+        return ""
+    try:
+        return make()
+    except Exception:  # noqa: BLE001 - a status line must never stop a run
+        logger.debug("status suffix failed", exc_info=True)
+        return ""
+
+
 def run_live_session(
     source: FrameSource,
     detect_fn: Callable[[LiveFrame], FrameResult],
@@ -179,6 +190,7 @@ def run_live_session(
     on_status: Callable[[LiveProgress], None] | None = None,
     status_every: int = 30,
     status_line: Callable[[str], None] | None = None,
+    status_suffix: Callable[[], str] | None = None,
     should_stop: Callable[[], bool] | None = None,
     final_attrs: Callable[[], dict[str, Any]] | None = None,
 ) -> LiveStats:
@@ -358,7 +370,7 @@ def run_live_session(
                     f"{captured / elapsed:.1f} fps captured | "
                     f"lag {time.time() - frame.timestamp:.2f}s | "
                     f"dropped {slot.drops} | failed {failed} | "
-                    f"tags {len(result.detection_rows)}"
+                    f"tags {len(result.detection_rows)}" + _suffix(status_suffix)
                 )
     finally:
         # Each cleanup step is isolated: one raising must not skip, or be

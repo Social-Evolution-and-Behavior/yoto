@@ -27,7 +27,9 @@ node = shutil.which("node")
 pytestmark = pytest.mark.skipif(node is None, reason="node is not installed")
 
 
-def _click(control: str, *, dialog: str = "ok", status: str = "idle") -> dict:
+def _click(
+    control: str, *, dialog: str = "ok", status: str = "idle", script: str = ""
+) -> dict:
     """Load the page's script, click *control*, report what it did.
 
     *dialog* selects whether the desktop folder dialog is available, so
@@ -35,7 +37,7 @@ def _click(control: str, *, dialog: str = "ok", status: str = "idle") -> dict:
     remote browser triggers it.
     """
     out = subprocess.run(
-        [str(node), str(_PROBE), str(_STATIC), control, dialog, status],
+        [str(node), str(_PROBE), str(_STATIC), control, dialog, status, script],
         capture_output=True,
         text=True,
         timeout=60,
@@ -78,6 +80,12 @@ def test_the_script_asks_for_no_element_the_page_lacks():
         ("rescan-btn", "/api/sources/rescan"),
         ("record-stop-btn", "/api/recording/stop"),
         ("folder-up", "/api/folders"),
+        ("alert-rearm-btn", "/api/alert/rearm"),
+        ("alert-save-btn", "/api/alert/save"),
+        ("alert-load-btn", "/api/alert/load"),
+        ("params-save-btn", "/api/params/save"),
+        ("params-load-btn", "/api/params/load"),
+        ("alert-clear-btn", "/api/alert/zone"),
     ],
 )
 def test_a_control_issues_the_request_it_promises(control, endpoint):
@@ -174,3 +182,118 @@ def test_going_fullscreen_asks_the_server_for_nothing():
     # stray request here would restart the stream.
     result = _click("fullscreen-btn")
     assert result["requests"] == [], result["requests"]
+
+
+def test_zone_click_maps_to_full_resolution():
+    # The video is shown at 400x200 but the frame is 1600x800: a click
+    # must land on the full-resolution pixel the detector works in.
+    result = _click("alert-draw-btn", script="zone")
+    assert result["clickError"] is None, result["clickError"]
+    puts = [
+        r
+        for r in result["requests"]
+        if r["url"] == "/api/alert/zone" and r["method"] == "PUT"
+    ]
+    assert len(puts) == 1, result["requests"]
+    assert puts[0]["body"] == {
+        "zone": {"shape": "rect", "points": [[200, 100], [600, 300]]}
+    }
+
+
+def test_zone_click_skips_the_fullscreen_letterbox():
+    # Fullscreen shows the stream with object-fit: contain, so a wide
+    # picture in a square box has bars above and below: clicks must be
+    # measured from the picture, not from the element.
+    result = _click("alert-draw-btn", script="zonefs")
+    puts = [
+        r
+        for r in result["requests"]
+        if r["url"] == "/api/alert/zone" and r["method"] == "PUT"
+    ]
+    assert len(puts) == 1, result["requests"]
+    assert puts[0]["body"] == {
+        "zone": {"shape": "rect", "points": [[200, 100], [600, 300]]}
+    }
+
+
+def test_save_without_a_path_asks_for_one_instead_of_requesting():
+    # No desktop for a dialog and nothing typed: nothing to save to.
+    result = _click("alert-save-btn", dialog="fail", script="nopath")
+    assert [r["url"] for r in result["requests"]] == ["/api/files/dialog"]
+    assert "path" in result["errorLine"], result["errorLine"]
+
+
+def test_save_opens_the_desktop_dialog_and_saves_where_it_says():
+    for control, endpoint in (
+        ("alert-save-btn", "/api/alert/save"),
+        ("params-save-btn", "/api/params/save"),
+        ("params-load-btn", "/api/params/load"),
+    ):
+        result = _click(control)
+        urls = [r["url"] for r in result["requests"]]
+        assert urls[:2] == ["/api/files/dialog", endpoint], urls
+        assert result["requests"][0]["body"]["mode"] == (
+            "save" if "save" in control else "open"
+        )
+        assert result["requests"][1]["body"] == {"path": "/chosen/file.json"}
+
+
+def test_without_a_desktop_save_uses_the_typed_path():
+    result = _click("alert-save-btn", dialog="fail")
+    saves = [r for r in result["requests"] if r["url"] == "/api/alert/save"]
+    assert saves and saves[0]["body"] == {"path": "/tmp/zone.json"}
+
+
+def test_an_ellipse_is_drawn_from_four_edge_clicks_shown_on_the_image():
+    result = _click("alert-draw-btn", script="ellipse")
+    assert result["overlay"].count("<circle") == 4, result["overlay"]
+    assert "Finish shape" in result["hint"], result["hint"]
+    puts = [r for r in result["requests"] if r["url"] == "/api/alert/zone"]
+    assert puts, result["requests"]
+    zone = puts[0]["body"]["zone"]
+    assert zone["shape"] == "ellipse" and len(zone["points"]) == 4
+
+
+def test_the_tag_family_is_a_menu_that_submits_the_choice():
+    result = _click("browse-btn", script="family")
+    assert result["menuValue"] == "tag36ARTag"
+    assert result["menuOptions"] == ["tag36ARTag", "tag25h9"]
+    puts = [r for r in result["requests"] if r["method"] == "PUT"]
+    assert puts and puts[0]["url"] == "/api/params", result["requests"]
+    assert puts[0]["body"] == {"tag_family": "tag25h9"}
+
+
+def test_params_file_buttons_ask_for_a_path_first():
+    for control in ("params-save-btn", "params-load-btn"):
+        result = _click(control, dialog="fail", script="nopath")
+        urls = [r["url"] for r in result["requests"]]
+        assert urls == ["/api/files/dialog"], urls
+        assert "path" in result["errorLine"], result["errorLine"]
+
+
+def test_classifier_and_tags_render():
+    result = _click("browse-btn", status="tags")
+    assert result["loadError"] is None
+    assert result["clfLine"].startswith("Classifier: 99.8% same, 0.13% other (n 2000)")
+    assert result["tagsSeen"] == "Tags seen: 26 / 40"
+    assert "12, 30" in result["tagsMissing"]
+
+
+def test_classifier_and_tags_hidden_without_them():
+    result = _click("browse-btn")
+    assert result["clfHidden"] is True
+
+
+def test_remove_admitted_button_posts():
+    result = _click("browse-btn", status="tags", script="admitted")
+    assert result["removeFound"] is True
+    posts = [r for r in result["requests"] if r["method"] == "POST"]
+    assert posts and posts[0]["url"] == "/api/track/admitted/remove"
+    assert posts[0]["body"] == {"tag_id": 126}
+
+
+def test_clearing_number_of_tags_sends_null():
+    result = _click("browse-btn", script="clearnb")
+    assert result["nbFound"] is True
+    puts = [r for r in result["requests"] if r["method"] == "PUT"]
+    assert puts and puts[0]["body"] == {"nb_tags": None}

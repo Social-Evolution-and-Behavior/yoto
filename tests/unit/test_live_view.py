@@ -689,3 +689,52 @@ def test_a_raising_estimator_never_breaks_the_view():
     with view.subscribe():
         view.handle_frame(frame, result)  # must not raise
         assert view._latest_estimates == []
+
+
+class _StubAlert:
+    def __init__(self, zone):
+        self.zone = zone
+
+
+@pytest.mark.parametrize(
+    "zone_dict",
+    [
+        {"shape": "rect", "points": [[40, 40], [200, 160]]},
+        {"shape": "ellipse", "points": [[40, 40], [200, 160]]},
+        {"shape": "polygon", "points": [[40, 40], [200, 40], [120, 160]]},
+    ],
+)
+def test_zone_is_drawn_on_the_stream_scaled(zone_dict):
+    from yoto.live.zone import Zone
+
+    view = ViewSink(scale=2, max_fps=1000.0)
+    view.alert = _StubAlert(Zone.from_dict(zone_dict))
+    view.show_yolo = view.show_quads = view.show_ids = False
+    with view.subscribe():
+        view.handle_frame(_blank_frame(1), FrameResult(1, 1.0, [], []))
+        chunk = next(view.jpeg_frames())
+    img = _decode_chunk(chunk)
+    # The top edge of each shape passes through full-res (120, 40), i.e.
+    # (60, 20) on the half-size stream; far from it stays background.
+    assert not _is_background(img[18:23, 57:64])
+    assert _is_background(img[2:8, 2:8])
+
+
+def test_no_zone_draws_nothing_extra():
+    view = ViewSink(scale=2, max_fps=1000.0)
+    view.alert = _StubAlert(None)
+    with view.subscribe():
+        view.handle_frame(_blank_frame(1), FrameResult(1, 1.0, [], []))
+        chunk = next(view.jpeg_frames())
+    assert _is_background(_decode_chunk(chunk)[18:23, 57:64])
+
+
+def test_classified_estimate_has_its_own_colour():
+    from yoto.constants import VIEW_COLOR_CLASSIFIED
+    from yoto.detection import _draw_image_overlay
+
+    blank = np.zeros((80, 80, 3), dtype=np.uint8)
+    empty = np.zeros((0, 4), dtype=np.float64)
+    rows = [{"tag_id": 7, "center_x": 40.0, "center_y": 40.0, "source": "classified"}]
+    out = _draw_image_overlay(blank, empty, [], estimate_rows=rows)
+    assert tuple(int(v) for v in out[40, 40]) == VIEW_COLOR_CLASSIFIED

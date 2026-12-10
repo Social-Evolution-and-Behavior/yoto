@@ -81,7 +81,59 @@ def test_update_rejects_unknown_key():
 def test_update_rejects_tier3_key_with_a_restart_message():
     p = _params()
     with pytest.raises(ParamValidationError, match="restart"):
+        p.update({"yolo_weights": "/tmp/other.pt"})
+
+
+def test_tag_family_change_rebuilds_and_moves_a_default_id_ceiling():
+    p = _params(max_tag_id=239)
+    assert p.update({"tag_family": "tag36h11"}, frame=12) is True
+    assert p.tag_family == "tag36h11"
+    assert p.snapshot().max_tag_id == 999
+    log = p.change_log()
+    assert {
+        "frame": 12,
+        "knob": "tag_family",
+        "old": "tag36ARTag",
+        "new": "tag36h11",
+    } in log
+    assert {"frame": 12, "knob": "max_tag_id", "old": 239, "new": 999} in log
+    assert p.changed_midrun is True
+    p.update({"tag_family": "tag36ARTag"})
+    assert p.snapshot().max_tag_id == 239
+
+
+def test_tag_family_change_keeps_a_chosen_id_ceiling():
+    p = _params(max_tag_id=237)
+    p.update({"tag_family": "tag25h9"})
+    assert p.snapshot().max_tag_id == 237
+
+
+def test_tag_family_must_be_a_known_family():
+    p = _params()
+    with pytest.raises(ParamValidationError, match="tag36h11"):
+        p.update({"tag_family": "tag36h12"})
+    assert p.tag_family == "tag36ARTag"
+
+
+def test_tag_family_is_reported_as_a_menu_and_locks_with_the_rest():
+    from yoto.constants import APRILTAG_FAMILIES
+
+    p = _params()
+    d = p.describe()["params"]["tag_family"]
+    assert d["choices"] == list(APRILTAG_FAMILIES)
+    assert d["editable"] is True and d["value"] == "tag36ARTag"
+    p.lock()
+    assert p.describe()["params"]["tag_family"]["editable"] is False
+    with pytest.raises(ParamsLockedError):
         p.update({"tag_family": "tag25h9"})
+
+
+def test_every_listed_family_builds_in_the_installed_decoder():
+    apriltag = pytest.importorskip("apriltag")
+    from yoto.constants import APRILTAG_FAMILIES
+
+    for family in APRILTAG_FAMILIES:
+        apriltag.apriltag(family)
 
 
 def test_locked_params_refuse_updates():
@@ -125,9 +177,9 @@ def test_describe_reports_tier_range_and_editability():
     assert d["locked"] is False
     assert d["params"]["conf"]["tier"] == 1
     assert d["params"]["decimate"]["tier"] == 2
-    assert d["params"]["tag_family"]["tier"] == 3
+    assert d["params"]["yolo_weights"]["tier"] == 3
     # Tier 3 is never editable
-    assert d["params"]["tag_family"]["editable"] is False
+    assert d["params"]["yolo_weights"]["editable"] is False
     # Tier 1 and Tier 2 are editable while unlocked
     assert d["params"]["conf"]["editable"] is True
     assert d["params"]["decimate"]["editable"] is True
@@ -329,6 +381,8 @@ def test_default_mode_covers_every_key_a_preset_can_set():
         name
         for name, spec in PARAM_SPEC.items()
         if spec.tier != 3 and name not in _SCALARS and name not in TRACK_KEYS
+        # The family is the experiment's tags, not a lighting setting.
+        and name != "tag_family"
     }
     assert set(defaults) == resettable
 
@@ -394,13 +448,13 @@ def test_the_track_knobs_are_tier_one_and_live_editable():
 
     assert TRACK_KEYS == {
         "track_horizon_s",
-        "track_window",
         "track_max_speed",
         "track_fill",
-        "track_fill_multiplier",
-        "track_fill_max_chain",
-        "track_fill_max_drift",
         "no_interpolation",
+        "nb_tags",
+        "clf_reads",
+        "clf_veto",
+        "clf_min_conf",
     }
     for name in TRACK_KEYS:
         assert PARAM_SPEC[name].tier == 1, f"{name} would need a restart"
@@ -430,7 +484,7 @@ def test_track_config_starts_at_the_defaults_and_follows_edits():
 
     assert params.update({"track_horizon_s": 1.25}) is False, "tier 1: no rebuild"
     assert params.track_config().horizon_s == 1.25
-    assert params.track_config().window == TRACK_DEFAULTS.window
+    assert params.track_config().max_speed == TRACK_DEFAULTS.max_speed
 
 
 def test_a_track_knob_never_reaches_the_apriltag_detector():
@@ -452,9 +506,9 @@ def test_track_knobs_are_range_checked_and_typed():
     with pytest.raises(ParamValidationError, match="must be <="):
         params.update({"track_horizon_s": 10.0})
     with pytest.raises(ParamValidationError, match="must be >="):
-        params.update({"track_window": 1})
+        params.update({"nb_tags": 0})
     with pytest.raises(ParamValidationError, match="must be <="):
-        params.update({"track_fill_max_chain": 500})
+        params.update({"clf_min_conf": 1.5})
     with pytest.raises(ParamValidationError, match="must be true or false"):
         params.update({"track_fill": "yes"})
 
@@ -468,12 +522,12 @@ def test_track_knobs_are_described_to_the_browser_and_logged_when_changed():
     params = _params_with_tracking()
     described = params.describe()["params"]
     assert described["track_fill"]["kind"] == "bool"
-    assert described["track_window"]["range"] == [2, 10]
-    assert described["track_window"]["editable"] is True
+    assert described["clf_min_conf"]["range"] == [0.0, 1.0]
+    assert described["clf_min_conf"]["editable"] is True
 
-    params.update({"track_window": 5}, frame=42)
+    params.update({"nb_tags": 40}, frame=42)
     assert params.changed_midrun is True
-    assert {"frame": 42, "knob": "track_window", "old": 3, "new": 5} in (
+    assert {"frame": 42, "knob": "nb_tags", "old": None, "new": 40} in (
         params.change_log()
     )
 
@@ -563,3 +617,60 @@ def test_no_interpolation_is_one_checkbox_for_the_whole_estimate():
     assert params.update({"no_interpolation": True}) is False, "tier 1"
     assert params.track_config().no_interpolation is True
     assert "no_interpolation" not in params.snapshot().apriltag_params
+
+
+def test_an_unset_enhancement_knob_shows_the_value_it_runs_at():
+    # The panel showed blank menus for tone_map and friends, which are
+    # simply absent until a preset sets them.
+    d = _params().describe()["params"]
+    assert d["tone_map"]["value"] == "none"
+    assert d["contrast_method"]["value"] == "simple"
+    assert d["upscale"]["value"] == 1.0
+
+
+def test_new_track_knobs_round_trip():
+    params = _params_with_tracking()
+    params.update(
+        {"nb_tags": 40, "clf_reads": False, "clf_veto": False, "clf_min_conf": 0.6}
+    )
+    cfg = params.track_config()
+    assert (cfg.nb_tags, cfg.clf_reads, cfg.clf_veto, cfg.clf_min_conf) == (
+        40,
+        False,
+        False,
+        0.6,
+    )
+    assert params.snapshot().clf_min_conf == 0.6
+    values = params.values()
+    assert values["nb_tags"] == 40 and values["clf_min_conf"] == 0.6
+    params.update({"nb_tags": None})
+    assert params.track_config().nb_tags is None
+
+
+def test_old_track_keys_load_with_notes():
+    params = _params_with_tracking()
+    _rebuild, notes = params.load_values(
+        {"track_window": 3, "track_fill_max_chain": 10, "conf": 0.3}
+    )
+    assert params.snapshot().conf == 0.3
+    assert len(notes) == 2
+    assert all("no longer used" in n for n in notes)
+
+
+def test_clf_min_conf_default_from_checkpoint():
+    from yoto.live.params import LiveParams
+
+    params = LiveParams(
+        {},
+        conf=0.1,
+        iou=0.4,
+        pad_ratio=0.34,
+        max_offset_ratio=0.6,
+        max_tag_id=999,
+        silence_ids=None,
+        tag_family="tag36h11",
+        yolo_weights="/tmp/w.pt",
+        clf_min_conf=0.509,
+    )
+    assert params.snapshot().clf_min_conf == 0.509
+    assert params.track_config().clf_min_conf == 0.509

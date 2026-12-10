@@ -10,8 +10,9 @@ Three tiers, because the cost of a change is wildly uneven:
   change means building a new detector: measured at 425 ms on
   ``tag36ARTag``, versus 0.27 ms for a decode.  See
   :mod:`yoto.live.detector`.
-* **Tier 3** — the YOLO weights and the tag family.  A weights reload takes
-  seconds and a family change also changes the valid ID range, so these are
+  The tag family is tier 2 too: a new family is a new detector, and
+  ``max_tag_id`` follows it when it was still at the old family's default.
+* **Tier 3** — the YOLO weights.  A reload takes seconds, so they are
   reported read-only and need a restart.
 """
 
@@ -21,6 +22,7 @@ import math
 import threading
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Sequence
 
+from yoto.constants import APRILTAG_FAMILIES, default_max_tag_id_for_family
 from yoto.exceptions import ParamsLockedError, ParamValidationError
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -102,14 +104,19 @@ PARAM_SPEC: dict[str, ParamDef] = {
         label="no interpolation — decoded positions only",
     ),
     "track_horizon_s": ParamDef(1, float, 0.0, 5.0, group=GROUP_TRACK),
-    "track_window": ParamDef(1, int, 2, 10, group=GROUP_TRACK),
     "track_max_speed": ParamDef(1, float, 0.0, None, group=GROUP_TRACK),
     "track_fill": ParamDef(
         1, bool, group=GROUP_TRACK, label="fill gaps from YOLO boxes"
     ),
-    "track_fill_multiplier": ParamDef(1, float, 0.0, 10.0, group=GROUP_TRACK),
-    "track_fill_max_chain": ParamDef(1, int, 0, 100, group=GROUP_TRACK),
-    "track_fill_max_drift": ParamDef(1, float, 0.0, 50.0, group=GROUP_TRACK),
+    # -- tier 1: the tag classifier and the number of tags ---------------
+    "nb_tags": ParamDef(
+        1, int, 1, 10000, group=GROUP_TRACK, label="number of tags (optional)"
+    ),
+    "clf_reads": ParamDef(1, bool, group=GROUP_TRACK, label="classifier reads"),
+    "clf_veto": ParamDef(1, bool, group=GROUP_TRACK, label="classifier checks fills"),
+    "clf_min_conf": ParamDef(
+        1, float, 0.0, 1.0, group=GROUP_TRACK, label="classifier cut-off"
+    ),
     # -- tier 1: enhancement stages, read per frame ----------------------
     "no_enhance": ParamDef(1, bool, group=GROUP_ENHANCE),
     # The three stage choices.  Live because the `ir` preset sets all
@@ -160,7 +167,7 @@ PARAM_SPEC: dict[str, ParamDef] = {
     "decode_sharpening": ParamDef(2, float, 0.0, 20.0, group=GROUP_DECODE),
     "max_hamming": ParamDef(2, int, 0, 5, group=GROUP_DECODE),
     # -- tier 3: restart required ----------------------------------------
-    "tag_family": ParamDef(3, str, group=GROUP_RESTART),
+    "tag_family": ParamDef(2, str, choices=APRILTAG_FAMILIES, group=GROUP_DECODE),
     "yolo_weights": ParamDef(3, str, group=GROUP_RESTART),
 }
 
@@ -189,15 +196,29 @@ _SCALARS: frozenset[str] = frozenset(
 TRACK_KEYS: frozenset[str] = frozenset(
     {
         "track_horizon_s",
-        "track_window",
         "track_max_speed",
         "track_fill",
+        "no_interpolation",
+        "nb_tags",
+        "clf_reads",
+        "clf_veto",
+        "clf_min_conf",
+    }
+)
+
+#: Estimator knobs of the old live fill, replaced by clean's motion fill.
+#: A parameter file that still holds them loads, with a note per key.
+REMOVED_TRACK_KEYS: frozenset[str] = frozenset(
+    {
+        "track_window",
         "track_fill_multiplier",
         "track_fill_max_chain",
         "track_fill_max_drift",
-        "no_interpolation",
     }
 )
+
+#: Parameters that may be empty (``None``): "not given".
+_OPTIONAL: frozenset[str] = frozenset({"nb_tags"})
 
 
 #: Values the enhancement chain uses for keys nothing has set.  Needed
@@ -249,7 +270,12 @@ def builtin_defaults() -> dict[str, Any]:
     shipped = _build_apriltag_params_simple()
     out: dict[str, Any] = {}
     for name, spec in PARAM_SPEC.items():
-        if spec.tier == 3 or name in _SCALARS or name in TRACK_KEYS:
+        if (
+            spec.tier == 3
+            or name in _SCALARS
+            or name in TRACK_KEYS
+            or name == "tag_family"
+        ):
             continue
         if name in shipped:
             value = shipped[name]
@@ -292,6 +318,8 @@ class ParamSnapshot(NamedTuple):
     silence_ids: Any | None
     #: Decode the whole frame instead of YOLO crops.
     no_yolo: bool
+    #: The tag classifier's cut-off (the agreement meter uses it).
+    clf_min_conf: float = 0.0
 
 
 class LiveParams:
@@ -318,6 +346,7 @@ class LiveParams:
         yolo_weights: str,
         no_yolo: bool = False,
         track: "TrackConfig | None" = None,
+        clf_min_conf: float | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._apriltag = dict(apriltag_params)
@@ -340,15 +369,18 @@ class LiveParams:
         cfg = track or TRACK_DEFAULTS
         self._track: dict[str, Any] = {
             "track_horizon_s": cfg.horizon_s,
-            "track_window": cfg.window,
             "track_max_speed": cfg.max_speed,
             "track_fill": cfg.fill,
-            "track_fill_multiplier": cfg.fill_multiplier,
-            "track_fill_max_chain": cfg.fill_max_chain,
-            "track_fill_max_drift": cfg.fill_max_drift,
             "no_interpolation": cfg.no_interpolation,
+            "nb_tags": cfg.nb_tags,
+            "clf_reads": cfg.clf_reads,
+            "clf_veto": cfg.clf_veto,
+            "clf_min_conf": float(
+                cfg.clf_min_conf if clf_min_conf is None else clf_min_conf
+            ),
         }
-        self._tier3 = {"tag_family": tag_family, "yolo_weights": yolo_weights}
+        self._family = tag_family
+        self._tier3 = {"yolo_weights": yolo_weights}
         self._changes: list[dict[str, Any]] = []
         self.locked = False
         self.changed_midrun = False
@@ -383,6 +415,31 @@ class LiveParams:
                 max_tag_id=self._scalars["max_tag_id"],
                 silence_ids=self._silence_array,
                 no_yolo=self._scalars["no_yolo"],
+                clf_min_conf=self._track["clf_min_conf"],
+            )
+
+    @property
+    def tag_family(self) -> str:
+        """The family the next detector build decodes."""
+        with self._lock:
+            return self._family
+
+    def _follow_family(self, old: str, new: str, frame: int | None) -> None:
+        """Move ``max_tag_id`` with the family when it was still the default.
+
+        ARTag keeps ids up to 239 and the other families up to 999, so a
+        switch away from ARTag with the ceiling left at 239 would silently
+        drop every higher id.  A ceiling the operator chose is kept.  The
+        caller holds ``_lock``.
+        """
+        current = self._scalars["max_tag_id"]
+        target = default_max_tag_id_for_family(new)
+        if old == new or current != default_max_tag_id_for_family(old):
+            return
+        if current != target:
+            self._scalars["max_tag_id"] = target
+            self._changes.append(
+                {"frame": frame, "knob": "max_tag_id", "old": current, "new": target}
             )
 
     def track_config(self) -> "TrackConfig":
@@ -392,13 +449,13 @@ class LiveParams:
         with self._lock:
             return TrackConfig(
                 horizon_s=self._track["track_horizon_s"],
-                window=self._track["track_window"],
                 max_speed=self._track["track_max_speed"],
                 fill=self._track["track_fill"],
-                fill_multiplier=self._track["track_fill_multiplier"],
-                fill_max_chain=self._track["track_fill_max_chain"],
-                fill_max_drift=self._track["track_fill_max_drift"],
                 no_interpolation=self._track["no_interpolation"],
+                clf_reads=self._track["clf_reads"],
+                clf_veto=self._track["clf_veto"],
+                clf_min_conf=self._track["clf_min_conf"],
+                nb_tags=self._track["nb_tags"],
             )
 
     def describe(self) -> dict[str, Any]:
@@ -423,10 +480,14 @@ class LiveParams:
                     value: Any = self._scalars[name]
                 elif name in TRACK_KEYS:
                     value = self._track[name]
+                elif name == "tag_family":
+                    value = self._family
                 elif spec.tier == 3:
                     value = self._tier3[name]
                 else:
-                    value = self._apriltag.get(name)
+                    # Unset runs at the pipeline's fallback; show that,
+                    # not a blank field.
+                    value = self._apriltag.get(name, _ABSENT_VALUE.get(name))
                 out[name] = {
                     "value": _json_safe(value),
                     "tier": spec.tier,
@@ -441,6 +502,8 @@ class LiveParams:
                     "editable": spec.tier != 3 and not self.locked,
                     "group": spec.group,
                     "label": spec.label or name,
+                    # May be left empty ("not given"): the page sends null.
+                    "optional": name in _OPTIONAL,
                 }
             return {
                 "locked": self.locked,
@@ -450,6 +513,57 @@ class LiveParams:
                 "groups": list(GROUP_ORDER),
                 "params": out,
             }
+
+    def values(self) -> dict[str, Any]:
+        """Every parameter's value, ready for a parameter file.
+
+        ``max_offset_ratio`` is ``None`` when the offset filter is off
+        (stored as ``inf``, which JSON cannot hold); :meth:`load_values`
+        reads ``None`` back the same way.  An enhancement key the session
+        never set is saved at the value the pipeline falls back to, and one
+        with no fallback is left out.
+        """
+        with self._lock:
+            out: dict[str, Any] = {}
+            for name, spec in PARAM_SPEC.items():
+                if name in _SCALARS:
+                    value: Any = self._scalars[name]
+                elif name in TRACK_KEYS:
+                    value = self._track[name]
+                elif name == "tag_family":
+                    value = self._family
+                elif spec.tier == 3:
+                    value = self._tier3[name]
+                else:
+                    # Unset means the pipeline's fallback, so save that.
+                    value = self._apriltag.get(name, _ABSENT_VALUE.get(name))
+                    if value is None:
+                        continue
+                out[name] = _json_safe(value)
+            return out
+
+    def load_values(
+        self, values: dict[str, Any], *, frame: int | None = None
+    ) -> tuple[bool, list[str]]:
+        """Apply a parameter file's values as one batch.
+
+        Returns ``(needs_rebuild, notes)``.  The YOLO weights cannot change
+        while the process runs, so different weights are left out and named
+        in *notes* rather than refusing the whole file.  Anything else that
+        is unknown or invalid refuses the whole file, like a preset.
+        """
+        changes = {k: v for k, v in values.items() if not k.startswith("_")}
+        notes: list[str] = []
+        for key in sorted(REMOVED_TRACK_KEYS & set(changes)):
+            del changes[key]
+            notes.append(f"{key}: no longer used (live now uses clean's motion fill)")
+        weights = changes.pop("yolo_weights", None)
+        if weights is not None and weights != self._tier3["yolo_weights"]:
+            notes.append(
+                f"YOLO weights not changed (the file has {weights}); "
+                "restart with --yoloweights or --params-file to use them"
+            )
+        return self.update(changes, frame=frame), notes
 
     def change_log(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -467,6 +581,10 @@ class LiveParams:
                     f"{name!r} cannot be changed while running — "
                     "restart the session to change it"
                 )
+            if name == "max_offset_ratio" and value is None:
+                continue  # the offset filter switched off (stored as inf)
+            if name in _OPTIONAL and value is None:
+                continue  # not given
             if spec.kind is bool:
                 if not isinstance(value, bool):
                     raise ParamValidationError(f"{name!r} must be true or false")
@@ -560,6 +678,10 @@ class LiveParams:
                 spec = PARAM_SPEC[name]
                 if spec.kind is bool:
                     coerced = value
+                elif name == "max_offset_ratio" and value is None:
+                    coerced = math.inf
+                elif name in _OPTIONAL and value is None:
+                    coerced = None
                 elif spec.kind is list:
                     # Sorted and de-duplicated so the change log records a
                     # real change rather than a reordering.
@@ -572,6 +694,12 @@ class LiveParams:
                 elif name in TRACK_KEYS:
                     old = self._track[name]
                     self._track[name] = coerced
+                elif name == "tag_family":
+                    old = self._family
+                    self._family = coerced
+                    # A ceiling given in the same batch is the one wanted.
+                    if "max_tag_id" not in changes:
+                        self._follow_family(old, coerced, frame)
                 else:
                     old = self._apriltag.get(name)
                     self._apriltag[name] = coerced

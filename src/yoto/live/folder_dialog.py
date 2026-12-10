@@ -1,4 +1,4 @@
-"""Open the desktop's own folder-chooser, on the machine running yoto.
+"""Open the desktop's own folder or file chooser, on the machine running yoto.
 
 A browser cannot hand back a filesystem path — an upload picker gives a
 page file *contents*, and ``showDirectoryPicker`` gives a handle with a
@@ -107,6 +107,71 @@ def choose_folder(initial: str | None = None) -> str | None:
             raise RuntimeError(
                 f"The dialog returned something that is not a folder: {chosen}"
             )
+        return chosen
+    finally:
+        _lock.release()
+
+
+def _zenity_file(initial: str | None, save: bool, title: str) -> list[str]:
+    argv = ["zenity", "--file-selection", f"--title={title}"]
+    if save:
+        argv += ["--save", "--confirm-overwrite"]
+    argv += ["--file-filter=JSON files | *.json", "--file-filter=All files | *"]
+    if initial:
+        argv.append(f"--filename={initial}")
+    return argv
+
+
+def _tk_file(initial: str | None, save: bool, title: str) -> list[str]:
+    start = initial or os.path.expanduser("~")
+    folder, name = (start, "") if os.path.isdir(start) else os.path.split(start)
+    call = "asksaveasfilename" if save else "askopenfilename"
+    script = (
+        "import tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk(); root.withdraw()\n"
+        f"path = filedialog.{call}(title={title!r}, initialdir={folder!r}, "
+        f"initialfile={name!r}, "
+        "filetypes=[('JSON files', '*.json'), ('All files', '*')])\n"
+        "print(path or '')\n"
+    )
+    return [sys.executable, "-c", script]
+
+
+def choose_file(
+    initial: str | None = None, *, save: bool, title: str = "yoto file"
+) -> str | None:
+    """Ask the desktop for a file to save to (*save*) or to open.
+
+    ``None`` means cancelled.  Raises :class:`RuntimeError` when no dialog
+    could be shown, like :func:`choose_folder`.
+    """
+    if not dialog_available():
+        raise RuntimeError("This machine has no desktop to show a file dialog on.")
+    if not _lock.acquire(blocking=False):
+        raise RuntimeError("A dialog is already open on the yoto machine.")
+    try:
+        if initial:
+            initial = os.path.expanduser(initial)
+        build = _zenity_file if shutil.which("zenity") else _tk_file
+        try:
+            done = subprocess.run(
+                build(initial, save, title),
+                capture_output=True,
+                text=True,
+                timeout=DIALOG_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                "The file dialog was left open too long; nothing was chosen."
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(f"Could not open a file dialog: {exc}") from exc
+        chosen = done.stdout.strip()
+        if not chosen:
+            return None
+        if save and "." not in os.path.basename(chosen):
+            chosen += ".json"  # typed without an extension
         return chosen
     finally:
         _lock.release()

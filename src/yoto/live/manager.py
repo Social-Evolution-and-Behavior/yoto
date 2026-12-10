@@ -12,13 +12,16 @@ side effect of how a session happened to end — cannot drift between them.
 from __future__ import annotations
 
 import argparse
+import os
 import logging
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, NamedTuple
 
+from yoto.constants import LIVE_STATUS_TAIL_LINES
 from yoto.exceptions import LiveSessionError
+from yoto.live.console import StatusTail
 from yoto.live.detector import DetectorHolder
 from yoto.live.params import LiveParams
 from yoto.live.session import LiveProgress, LiveStats, run_live_session
@@ -123,6 +126,10 @@ class SessionStatus(NamedTuple):
     #: ``False`` when no session is running, since there is no detector to
     #: rebuild.
     detector_rebuilding: bool = False
+    #: The tag classifier's agreement meter and settings, or ``None``.
+    classifier: dict[str, Any] | None = None
+    #: Tags seen / number given / missing / admitted, or ``None``.
+    tags: dict[str, Any] | None = None
 
 
 _IDLE = SessionStatus(
@@ -155,6 +162,8 @@ def run_session(
     params: LiveParams | None = None,
     on_motif: Callable[[Any, str, str | None, bool, str], None] | None = None,
     on_holder: Callable[[DetectorHolder], None] | None = None,
+    on_estimator: Callable[[Any], None] | None = None,
+    alert: Any | None = None,
 ) -> LiveStats:
     """Build and run one live session.
 
@@ -199,7 +208,7 @@ def run_session(
     if params is None:
         params = _cli._build_live_params(args)
     params.begin_session()
-    holder = DetectorHolder(params, args.tag_family)
+    holder = DetectorHolder(params)
     if on_holder is not None:
         on_holder(holder)
     # First in the list, deliberately: run_live_session dispatches sinks
@@ -207,8 +216,19 @@ def run_session(
     # estimator has already consumed.  It is built whether or not
     # tracking is saved — the loop needs positions either way, which is
     # what makes --save-tracking False a usable test mode.
-    estimator = TrackEstimator(params.track_config)
+    classifier = getattr(args, "live_classifier", None)
+    estimator = TrackEstimator(
+        params.track_config,
+        # Read every frame: a tag family changed from the page turns the
+        # classifier's reads and checks off until it matches again.
+        family_ok=lambda: classifier is not None
+        and classifier.family == params.tag_family,
+        codebook=None if classifier is None else classifier.codebook,
+    )
+    if on_estimator is not None:
+        on_estimator(estimator)
     sinks: list[Any] = [estimator]
+    alert_sink: Any | None = None
     locked_by_this_session = False
 
     try:
@@ -268,6 +288,27 @@ def run_session(
         source = _cli._build_live_source_for(args, spec.source, api_key=api_key)
         detect_fn = _cli._build_live_detect_fn(args, params, holder)
 
+        if alert is not None:
+            # Second, right after the estimator: it reads the positions
+            # the estimator has just updated for this frame.
+            csv_path = (
+                None
+                if paths is None
+                else os.path.join(
+                    paths.raw_dir, paths.stem + args.dataname + "_alerts.csv"
+                )
+            )
+            alert_sink = alert.begin_session(
+                replay=getattr(source, "finished", None) is not None,
+                csv_path=csv_path,
+                recording=recording_filename or source.describe,
+                estimator=estimator,
+            )
+            # Inserted, not appended: it must run before the pickle and
+            # the view.  Built here, before the pickle sink, so a failure
+            # opening the CSV cannot cost the tracking output.
+            sinks.insert(1, alert_sink)
+
         if paths is not None:
             params.lock()  # saving run: knobs locked until unlocked
             locked_by_this_session = True
@@ -278,7 +319,11 @@ def run_session(
                 source_desc=source.describe,
                 flush_interval=args.flush_interval,
                 dataname=args.dataname,
-                attrs=_cli._live_attrs(args, serial, recording_filename, params),
+                attrs={
+                    **_cli._live_attrs(args, serial, recording_filename, params),
+                    **_alert_attrs(alert),
+                },
+                clf=getattr(args, "live_classifier", None),
             )
             sinks.append(sink)
             if on_output is not None:
@@ -317,15 +362,29 @@ def run_session(
                 "yoto_param_changes": params.change_log(),
             }
 
+        def _status_suffix() -> str:
+            parts = []
+            if classifier is not None:
+                agree = classifier.agreement()
+                if agree["n"]:
+                    parts.append(f"clf other-id {100 * agree['other']:.2f}%")
+            tags = estimator.tags_status()
+            if tags["nb_tags"]:
+                parts.append(f"tags {tags['seen']}/{tags['nb_tags']}")
+            return "".join(f" | {p}" for p in parts)
+
         return run_live_session(
             source,
             detect_fn,
             sinks,
+            status_suffix=_status_suffix,
             stop_event=stop_event,
             max_frames=args.max_frames,
             max_duration=args.max_duration,
             status_every=args.status_every,
-            status_line=print,
+            status_line=StatusTail(
+                getattr(args, "status_lines", LIVE_STATUS_TAIL_LINES)
+            ),
             should_stop=should_stop,
             on_status=on_status,
             final_attrs=_final_attrs,
@@ -341,11 +400,36 @@ def run_session(
                 params.release()
         finally:
             holder.close()
+        if alert_sink is not None:
+            # Idempotent: run_live_session normally closed it already, but
+            # a startup failure after begin_session must not leave the
+            # alert CSV open.
+            alert_sink.close()
         try:
             if view is not None:
                 view.estimator = None
         except Exception:
             logger.debug("Could not detach the estimator from the view", exc_info=True)
+
+
+def _alert_attrs(alert: Any | None) -> dict[str, Any]:
+    """The zone alert's provenance for the pickle attrs (never the token)."""
+    if alert is None:
+        return {}
+    try:
+        state = alert.describe()
+    except Exception:
+        logger.debug("Could not describe the zone alert", exc_info=True)
+        return {}
+    if not state.get("settings", {}).get("enabled"):
+        return {}
+    return {
+        "yoto_alert": {
+            "zone": state.get("zone"),
+            "image_size": state.get("image_size"),
+            "settings": state.get("settings"),
+        }
+    }
 
 
 class SessionManager:
@@ -356,11 +440,14 @@ class SessionManager:
         args: argparse.Namespace,
         view: Any | None = None,
         params: LiveParams | None = None,
+        alert: Any | None = None,
     ) -> None:
         from yoto import cli as _cli
 
         self._args = args
         self._view = view
+        #: Process-lifetime zone alert controller, handed to every session.
+        self.alert = alert
         #: Process-lifetime parameter object — outlives any single
         #: session so an edit made with no session running still applies
         #: to the next one.
@@ -420,6 +507,8 @@ class SessionManager:
         #: and ``status().detector_rebuilding`` are no-ops/``False``
         #: without one.
         self._holder: DetectorHolder | None = None
+        #: The current session's track estimator (tags status, admission).
+        self._estimator: Any = None
         #: Serializes the recording-control operations against each other.
         #: Deliberately *not* ``_lock``: these hold it across Motif
         #: network calls and across ``stop()``/``start()``, and
@@ -510,6 +599,8 @@ class SessionManager:
                 params=self.params,
                 on_motif=self._on_motif,
                 on_holder=fresh(self._on_holder),
+                on_estimator=fresh(self._on_estimator),
+                alert=self.alert,
             )
             if current():
                 with self._lock:
@@ -523,6 +614,7 @@ class SessionManager:
             with self._lock:
                 if self._generation == generation:
                     self._holder = None
+                    self._estimator = None
             self._done.set()
 
     def _on_motif(
@@ -563,6 +655,31 @@ class SessionManager:
     def _on_holder(self, holder: DetectorHolder) -> None:
         with self._lock:
             self._holder = holder
+
+    def _on_estimator(self, estimator: Any) -> None:
+        with self._lock:
+            self._estimator = estimator
+
+    def remove_admitted(self, tag_id: int) -> bool | None:
+        """Take an admitted tag out of the colony; None with no session."""
+        with self._lock:
+            estimator = self._estimator
+        if estimator is None:
+            return None
+        return bool(estimator.remove_admitted(int(tag_id)))
+
+    def _classifier_status(self) -> dict[str, Any] | None:
+        clf = getattr(self._args, "live_classifier", None)
+        if clf is None:
+            return None
+        return {
+            **clf.agreement(),
+            "cutoff": self.params.snapshot().clf_min_conf,
+            "family": clf.family,
+            "family_ok": clf.family == self.params.tag_family,
+            "device": "GPU" if clf.on_gpu else "CPU",
+            "failed_frames": clf.failed_frames,
+        }
 
     @property
     def default_output_dir(self) -> str | None:
@@ -1016,6 +1133,14 @@ class SessionManager:
             recording_codec = self._recording_codec if still_recording else None
             since = self._recording_since if still_recording else None
             holder = self._holder
+            estimator = self._estimator
+        classifier = self._classifier_status()
+        tags = None
+        if estimator is not None and running:
+            try:
+                tags = estimator.tags_status()
+            except Exception:  # noqa: BLE001 - status must never fail
+                logger.debug("Could not read the tags status", exc_info=True)
         # Derived, never latched: a recording of ours rolling with no
         # tracking thread alive on it is the state the operator most
         # needs to notice, and it must raise itself however tracking was
@@ -1038,6 +1163,8 @@ class SessionManager:
                 recording_elapsed=recording_elapsed,
                 recording_without_tracking=recording_without_tracking,
                 detector_rebuilding=detector_rebuilding,
+                classifier=classifier,
+                tags=tags,
             )
         elapsed = progress.elapsed or 1e-9
         return SessionStatus(
@@ -1061,4 +1188,6 @@ class SessionManager:
             recording_elapsed=recording_elapsed,
             recording_without_tracking=recording_without_tracking,
             detector_rebuilding=detector_rebuilding,
+            classifier=classifier,
+            tags=tags,
         )

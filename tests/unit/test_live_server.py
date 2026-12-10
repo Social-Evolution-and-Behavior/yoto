@@ -378,7 +378,8 @@ def test_get_params_reports_tiers_and_editability():
     assert body["locked"] is False
     assert body["params"]["conf"]["tier"] == 1
     assert body["params"]["decimate"]["tier"] == 2
-    assert body["params"]["tag_family"]["editable"] is False
+    assert body["params"]["tag_family"]["editable"] is True
+    assert body["params"]["yolo_weights"]["editable"] is False
 
 
 def test_put_params_applies_a_tier1_change():
@@ -404,9 +405,19 @@ def test_put_params_out_of_range_is_422():
 
 def test_put_params_tier3_is_422_naming_restart():
     client, _, _ = _client()
-    r = client.put("/api/params", json={"tag_family": "tag25h9"})
+    r = client.put("/api/params", json={"yolo_weights": "/tmp/x.pt"})
     assert r.status_code == 422
     assert "restart" in r.json()["detail"]
+
+
+def test_put_tag_family_switches_the_decoder():
+    client, manager, _ = _client()
+    r = client.put("/api/params", json={"tag_family": "tag25h9"})
+    assert r.status_code == 200
+    assert manager.params.tag_family == "tag25h9"
+    assert manager.rebuild_requests == 1
+    r = client.put("/api/params", json={"tag_family": "nope"})
+    assert r.status_code == 422
 
 
 def test_put_params_while_locked_is_409():
@@ -571,7 +582,7 @@ def test_put_params_between_sessions_is_not_a_midrun_change():
 def test_put_params_applies_nothing_from_a_rejected_batch():
     client, manager, _ = _client()
     before = manager.params.snapshot()
-    r = client.put("/api/params", json={"conf": 0.3, "tag_family": "tag25h9"})
+    r = client.put("/api/params", json={"conf": 0.3, "tag_family": "nope"})
     assert r.status_code == 422
     assert manager.params.snapshot().conf == before.conf
     assert manager.params.change_log() == []
@@ -675,9 +686,8 @@ def test_str_params_are_reported_editable_false_and_rendered_as_text():
     # input, which would show them empty.
     client, _, _ = _client()
     body = client.get("/api/params").json()
-    for name in ("tag_family", "yolo_weights"):
-        assert body["params"][name]["kind"] == "str"
-        assert body["params"][name]["editable"] is False
+    assert body["params"]["yolo_weights"]["kind"] == "str"
+    assert body["params"]["yolo_weights"]["editable"] is False
     js = client.get("/static/app.js").text
     assert '"text"' in js
     # readOnly, never disabled: a disabled input cannot be focused,
@@ -1212,3 +1222,185 @@ def test_default_mode_undoes_ir_mode_completely():
 def test_default_is_offered_first_and_is_not_a_file():
     client, _, _ = _client()
     assert client.get("/api/params/presets").json()["presets"][0] == "default"
+
+
+class _StubAlert:
+    """Duck-typed AlertController: records calls, refuses what it is told to."""
+
+    def __init__(self):
+        self.calls = []
+        self.zone = None
+
+    def describe(self):
+        return {"state": "armed", "calls": len(self.calls)}
+
+    def update(self, changes):
+        if "dwell_s" in changes and changes["dwell_s"] < 0:
+            raise ValueError("dwell_s must be positive")
+        self.calls.append(("update", changes))
+
+    def set_zone(self, zone):
+        if zone is not None and zone.get("shape") == "blob":
+            raise ValueError("unknown shape 'blob'")
+        self.calls.append(("zone", zone))
+
+    def rearm(self):
+        self.calls.append(("rearm",))
+
+    def save(self, path):
+        self.calls.append(("save", path))
+
+    def load(self, path):
+        if path.endswith("other.json"):
+            raise ValueError("drawn on a 100x100 image, this camera is 200x200")
+        self.calls.append(("load", path))
+
+
+def _alert_client():
+    from yoto.live import server
+
+    alert = _StubAlert()
+    app = server.build_app(_FakeManager(), ViewSink(), probe_webcams=False, alert=alert)
+    return TestClient(app), alert
+
+
+def test_alert_endpoints_reach_the_controller():
+    client, alert = _alert_client()
+    assert client.get("/api/alert").json()["state"] == "armed"
+    assert client.put("/api/alert", json={"dwell_s": 3.0}).status_code == 200
+    zone = {"shape": "rect", "points": [[0, 0], [10, 10]]}
+    assert client.put("/api/alert/zone", json={"zone": zone}).status_code == 200
+    assert client.put("/api/alert/zone", json={"zone": None}).status_code == 200
+    assert client.post("/api/alert/rearm").status_code == 200
+    assert client.post("/api/alert/save", json={"path": "/x/a.json"}).status_code == 200
+    assert client.post("/api/alert/load", json={"path": "/x/a.json"}).status_code == 200
+    assert alert.calls == [
+        ("update", {"dwell_s": 3.0}),
+        ("zone", zone),
+        ("zone", None),
+        ("rearm",),
+        ("save", "/x/a.json"),
+        ("load", "/x/a.json"),
+    ]
+
+
+def test_alert_refusals_are_400_with_the_reason():
+    client, _ = _alert_client()
+    r = client.put("/api/alert/zone", json={"zone": {"shape": "blob", "points": []}})
+    assert r.status_code == 400 and "blob" in r.json()["detail"]
+    r = client.post("/api/alert/load", json={"path": "/x/other.json"})
+    assert r.status_code == 400 and "100x100" in r.json()["detail"]
+    r = client.put("/api/alert", json={"dwell_s": -1})
+    assert r.status_code == 400
+
+
+def test_alert_endpoints_404_without_a_controller():
+    client, _, _ = _client()
+    assert client.get("/api/alert").status_code == 404
+
+
+def test_params_file_save_then_load_round_trips(tmp_path):
+    client, manager, _ = _client()
+    client.put("/api/params", json={"conf": 0.3, "tag_family": "tag25h9"})
+    path = str(tmp_path / "p.json")
+    r = client.post("/api/params/save", json={"path": path})
+    assert r.status_code == 200 and r.json()["saved"] == path
+    client.put("/api/params", json={"conf": 0.5, "tag_family": "tag36ARTag"})
+    before = manager.rebuild_requests
+    r = client.post("/api/params/load", json={"path": path})
+    assert r.status_code == 200, r.text
+    assert r.json()["notes"] == []
+    assert manager.params.snapshot().conf == 0.3
+    assert manager.params.tag_family == "tag25h9"
+    assert manager.rebuild_requests == before + 1
+
+
+def test_params_file_load_errors_map_to_statuses(tmp_path):
+    client, manager, _ = _client()
+    r = client.post("/api/params/load", json={"path": str(tmp_path / "none.json")})
+    assert r.status_code == 400
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"conf": 5.0}')
+    r = client.post("/api/params/load", json={"path": str(bad)})
+    assert r.status_code == 422
+    good = tmp_path / "good.json"
+    good.write_text('{"conf": 0.2}')
+    manager.params.lock()
+    r = client.post("/api/params/load", json={"path": str(good)})
+    assert r.status_code == 409
+
+
+def test_the_file_dialog_passes_mode_and_answers_with_the_path(monkeypatch):
+    from yoto.live import folder_dialog
+
+    calls = []
+
+    def choose(initial, *, save, title):
+        calls.append((initial, save, title))
+        return "/picked.json"
+
+    monkeypatch.setattr(folder_dialog, "choose_file", choose)
+    client, _ = _loopback_client()
+    body = client.post(
+        "/api/files/dialog", json={"path": "/a.json", "mode": "open", "title": "T"}
+    ).json()
+    assert body == {"path": "/picked.json", "cancelled": False}
+    assert calls == [("/a.json", False, "T")]
+
+
+def test_the_file_dialog_refuses_a_remote_browser():
+    client, _, _ = _client()
+    r = client.post("/api/files/dialog", json={"mode": "save"})
+    assert r.status_code == 409 and "type the path" in r.json()["detail"]
+
+
+# -- tag classifier and number of tags ----------------------------------------
+
+
+class _TagManager(_FakeManager):
+    def __init__(self, running=True, admitted=(126,)):
+        super().__init__(running=running)
+        self.admitted = set(admitted)
+        self._status = self._status._replace(
+            classifier={
+                "n": 2000,
+                "same": 0.998,
+                "other": 0.0013,
+                "cutoff": 0.509,
+                "family_ok": True,
+                "device": "GPU",
+            },
+            tags={
+                "seen": 26,
+                "nb_tags": 40,
+                "missing": [12],
+                "admitted": [{"tag_id": 126, "reads": 52}],
+            },
+        )
+
+    def remove_admitted(self, tag_id):
+        if not self._status.running:
+            return None
+        if tag_id in self.admitted:
+            self.admitted.discard(tag_id)
+            return True
+        return False
+
+
+def test_status_carries_classifier_and_tags():
+    client, _, _ = _client(_TagManager())
+    body = client.get("/api/status").json()
+    assert body["classifier"]["other"] == 0.0013
+    assert body["tags"]["seen"] == 26 and body["tags"]["missing"] == [12]
+
+
+def test_remove_admitted_tag():
+    client, manager, _ = _client(_TagManager())
+    r = client.post("/api/track/admitted/remove", json={"tag_id": 126})
+    assert r.status_code == 200 and 126 not in manager.admitted
+    r = client.post("/api/track/admitted/remove", json={"tag_id": 5})
+    assert r.status_code == 404
+    idle, _m, _v = _client(_TagManager(running=False))
+    assert (
+        idle.post("/api/track/admitted/remove", json={"tag_id": 126}).status_code == 409
+    )

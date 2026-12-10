@@ -10,8 +10,11 @@ h2 { font-size: .85rem; text-transform: uppercase; letter-spacing: .06em;
      color: var(--muted); margin: 0 0 .75rem; }
 .badge { font-size: .75rem; padding: .15rem .5rem; border-radius: 999px;
          background: #2a2e36; color: var(--muted); }
-main { display: grid; grid-template-columns: 18rem 1fr 14rem;
+main { display: grid; grid-template-columns: 18rem 1fr 17rem;
        gap: 1rem; padding: 1rem; align-items: start; }
+/* Three independent columns, so a panel sits right under the one above
+   it instead of waiting for the tall video row to end. */
+.col { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
 .panel { background: var(--panel); border-radius: 8px; padding: 1rem; }
 ul { list-style: none; margin: 0 0 .5rem; padding: 0;
      max-height: 12rem; overflow-y: auto; }
@@ -39,7 +42,7 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
         border-radius: 4px; }
 .param-row { display: flex; justify-content: space-between;
              align-items: center; gap: .5rem; }
-.param-row input[type=number] { width: 8rem; }
+.param-row input[type=number], .param-row select { width: 8rem; }
 /* A tier-3 path such as a .pt weights file is far longer than a field
    sharing its row: wrap it onto its own full-width line so the value can
    be read, selected and copied (it is read-only, not disabled). */
@@ -83,3 +86,22 @@ h3 { font-size: .75rem; text-transform: uppercase; color: var(--muted);
   border-radius: 0; margin: 0; padding: 0; }
 #video-wrap:fullscreen #video { width: 100%; height: 100%;
   object-fit: contain; border-radius: 0; }
+
+/* Zone alert panel. */
+#alert-panel input[type=number], #alert-panel select { width: 100%; }
+#alert-panel .badge.fired { background: var(--bad); color: #0b0d10; }
+#alert-events { max-height: 10rem; }
+#alert-events li { cursor: default; font-size: .8rem; }
+#video.drawing { cursor: crosshair; }
+
+/* What the operator clicks while drawing a zone, drawn over the picture.
+   The SVG has the stream's full-resolution viewBox and "meet" fitting, so
+   it lines up with the picture in the inline view and the letterboxed
+   fullscreen view alike. */
+#video-stage { position: relative; display: inline-block; max-width: 100%;
+               line-height: 0; }
+#zone-overlay { position: absolute; inset: 0; width: 100%; height: 100%;
+                pointer-events: none; overflow: visible; }
+#video-wrap:fullscreen #video-stage { width: 100%; height: 100%; }
+#zone-overlay .pt { fill: #00d7ff; stroke: #000; }
+#zone-overlay .edge { fill: none; stroke: #00d7ff; stroke-dasharray: 6 4; }

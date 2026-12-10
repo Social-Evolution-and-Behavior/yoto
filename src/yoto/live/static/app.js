@@ -71,6 +71,69 @@ function setVideo(on) {
   }
 }
 
+const pct = (v, digits) =>
+  v === null || v === undefined ? "–" : `${(100 * v).toFixed(digits)}%`;
+
+// The classifier's agreement with AprilTag on the boxes AprilTag read:
+// the only ground truth on live pixels. "other" is the error that matters.
+function renderClassifier(clf) {
+  const line = el("clf-line");
+  if (!clf) {
+    line.hidden = true;
+    return;
+  }
+  line.hidden = false;
+  line.className = clf.family_ok ? "muted" : "warn";
+  line.textContent = clf.family_ok
+    ? `Classifier: ${pct(clf.same, 1)} same, ${pct(clf.other, 2)} other ` +
+      `(n ${clf.n}), cut-off ${Number(clf.cutoff).toFixed(3)}, ${clf.device}`
+    : `Classifier off: it reads ${clf.family} tags, the session decodes ` +
+      "another family.";
+}
+
+function renderTags(tags) {
+  const box = el("tags-box");
+  if (!tags) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  el("tags-seen").textContent = tags.nb_tags
+    ? `Tags seen: ${tags.seen} / ${tags.nb_tags}`
+    : `Tags seen: ${tags.seen}`;
+  el("tags-missing").textContent = tags.missing.length
+    ? `Not seen for a while: ${tags.missing.join(", ")}`
+    : "";
+  const list = el("tags-admitted");
+  list.innerHTML = "";
+  for (const a of tags.admitted) {
+    const item = document.createElement("li");
+    item.appendChild(
+      document.createTextNode(
+        `Tag ${a.tag_id} admitted from ${a.reads} classifier reads `
+      )
+    );
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove";
+    remove.dataset.tag = String(a.tag_id);
+    remove.addEventListener("click", async () => {
+      try {
+        await jsonFetch("/api/track/admitted/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tag_id: a.tag_id }),
+        });
+        refreshStatus();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+    item.appendChild(remove);
+    list.appendChild(item);
+  }
+}
+
 async function refreshStatus() {
   try {
     const st = await jsonFetch("/api/status");
@@ -146,6 +209,8 @@ async function refreshStatus() {
       warn.hidden = true;
     }
     el("rebuild-indicator").hidden = !st.detector_rebuilding;
+    renderClassifier(st.classifier);
+    renderTags(st.tags);
     // The Start button is not the only way a session begins: a page
     // loaded (or reloaded) against a session already running must show
     // the video its checked toggle promises, not an empty <img>.
@@ -311,11 +376,30 @@ function numberStep(def) {
   return 1;
 }
 
+// A menu for a knob with a fixed set of values (the tag family, the
+// enhancement stages). An option missing from the list — a family given on
+// the command line that the menu does not know — is added so the menu
+// still shows what is actually running.
+function ensureOption(select, value) {
+  const text = paramText(value);
+  // `children` is an HTMLCollection in a browser: no array methods.
+  if (Array.from(select.children).some((o) => o.value === text)) return;
+  const opt = document.createElement("option");
+  opt.value = text;
+  opt.textContent = text;
+  select.appendChild(opt);
+}
+
 function paramRow(name, def) {
   const row = document.createElement("label");
   row.className = "param-row";
-  const input = document.createElement("input");
-  if (def.kind === "bool") {
+  const input = document.createElement(def.choices ? "select" : "input");
+  if (def.choices) {
+    for (const choice of def.choices) ensureOption(input, choice);
+    // Firefox steps a focused menu on the wheel too, and a stray scroll
+    // over the tag family would switch the decoder mid-run.
+    input.addEventListener("wheel", () => input.blur(), { passive: true });
+  } else if (def.kind === "bool") {
     input.type = "checkbox";
   } else if (def.kind === "str") {
     // A number input holding a string shows empty, and `disabled` would
@@ -334,6 +418,8 @@ function paramRow(name, def) {
     row.classList.add("param-row-str");
   } else {
     input.type = "number";
+    if (def.optional) input.placeholder = "optional";
+    input.dataset.param = name;
     if (def.range[0] !== null) input.min = def.range[0];
     if (def.range[1] !== null) input.max = def.range[1];
     input.step = numberStep(def);
@@ -404,6 +490,10 @@ function patchParam(name, def, force) {
   } else if (input.readOnly) {
     input.value = paramText(def.value);
     input.title = paramText(def.value);
+  } else if (def.choices) {
+    ensureOption(input, def.value);
+    input.value = paramText(def.value);
+    input.disabled = !def.editable;
   } else {
     input.value = paramText(def.value);
     input.disabled = !def.editable;
@@ -436,6 +526,8 @@ function submitParam(name, def, input) {
   let value;
   if (def.kind === "bool") {
     value = input.checked;
+  } else if (def.choices) {
+    value = input.value;
   } else if (def.kind === "list") {
     value = parseIdList(input.value);
     if (value === null) {
@@ -446,6 +538,8 @@ function submitParam(name, def, input) {
       input.value = paramText(paramValues.get(name));
       return;
     }
+  } else if (def.optional && input.value.trim() === "") {
+    value = null; // an optional knob cleared: "not given"
   } else if (!usableNumber(input)) {
     // `Number("")` is 0, and 0 is in range for most of these knobs, so
     // clearing `conf` and tabbing away would silently accept every YOLO
@@ -585,6 +679,31 @@ async function loadPresets() {
   }
 }
 
+// Save writes every parameter; Load takes that file or any AprilTag
+// preset file. Load is all or nothing, except YOLO weights a running
+// process cannot swap — the server names those instead.
+for (const [id, verb] of [["params-save-btn", "save"], ["params-load-btn", "load"]]) {
+  el(id).addEventListener("click", async () => {
+    const path = await pickFile(
+      "params-file",
+      verb === "save" ? "save" : "open",
+      verb === "save" ? "Save yoto parameters" : "Load parameters or a preset"
+    );
+    if (!path) return;
+    try {
+      const body = await jsonFetch(`/api/params/${verb}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      applyParams(body);
+      showError((body.notes || []).join(" "));
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+}
+
 loadPresets().catch((e) => showError(e.message));
 loadSources(false).catch((e) => showError(e.message));
 refreshStatus();
@@ -592,6 +711,7 @@ loadParams().catch((e) => showError(e.message));
 setInterval(() => {
   refreshStatus();
   loadParams().catch((e) => showError(e.message));
+  refreshAlert().catch(() => {});
 }, 1000);
 
 
@@ -657,6 +777,29 @@ function browseTo(path) {
 // makes it unavailable — no display, a dialog already open, or a browser
 // on a different machine, where the window would appear somewhere they
 // cannot see it — falls back to listing folders in the page.
+// Save and Load ask the desktop of the yoto machine for a file, starting
+// from what is typed in the box. Without a desktop (or from another
+// machine) the typed path is used as it is. Returns the path, or null
+// when there is nothing to do.
+async function pickFile(inputId, mode, title) {
+  const typed = el(inputId).value.trim();
+  let body;
+  try {
+    body = await jsonFetch("/api/files/dialog", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: typed || null, mode, title }),
+    });
+  } catch (err) {
+    if (typed) return typed;
+    showError(`${err.message} Type the file path in the box.`);
+    return null;
+  }
+  if (body.cancelled) return null;
+  el(inputId).value = body.path;
+  return body.path;
+}
+
 async function chooseFolder() {
   const current = el("output-dir").value.trim() || null;
   try {
@@ -687,3 +830,279 @@ el("folder-use").addEventListener("click", () => {
 el("folder-cancel").addEventListener("click", () => {
   el("folder-picker").hidden = true;
 });
+
+
+// -- the zone alert ----------------------------------------------------
+// The server owns the zone and the settings; this panel shows them and
+// sends changes.  Clicks are mapped to FULL-resolution pixels (the
+// detector's), whatever scale the stream is shown at.
+const ALERT_FIELDS = {
+  "alert-channel": ["channel", "text"],
+  "alert-dwell": ["dwell_s", "number"],
+  "alert-rearm": ["rearm", "text"],
+  "alert-rearm-empty": ["rearm_empty_s", "number"],
+  "alert-ids": ["ids", "text"],
+  "alert-fill-min-conf": ["fill_min_conf", "number"],
+  "alert-rearm-box-conf": ["rearm_box_conf", "number"],
+};
+let alertImageSize = null;
+// null when not drawing, else {shape, points} in full-resolution pixels.
+let alertDrawing = null;
+
+function alertJson(url, method, body) {
+  return jsonFetch(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+function applyAlert(body) {
+  alertImageSize = body.image_size || null;
+  const s = body.settings;
+  const focused = document.activeElement;
+  if (el("alert-enabled") !== focused) el("alert-enabled").checked = !!s.enabled;
+  for (const [id, [key]] of Object.entries(ALERT_FIELDS)) {
+    // The field under the cursor is left alone: a poll must not retype
+    // an edit in progress.
+    if (el(id) !== focused) el(id).value = s[key] === null ? "" : String(s[key]);
+  }
+  const badge = el("alert-state");
+  badge.textContent = body.state + (body.replay ? " (replay)" : "");
+  badge.className = body.state === "fired" ? "badge fired" : "badge";
+  const sl = body.slack;
+  el("alert-slack").textContent =
+    `Slack: ${sl.state}` +
+    (sl.problem ? ` — ${sl.problem}` : "") +
+    ` — sent ${sl.sent}, failed ${sl.failed}, pending ${sl.pending}` +
+    (sl.last_error ? ` — last error: ${sl.last_error}` : "");
+  const list = el("alert-events");
+  list.innerHTML = "";
+  for (const t of body.timers) {
+    const li = document.createElement("li");
+    li.textContent = `tag ${t.tag}: ${t.seconds.toFixed(1)} s in zone`;
+    list.appendChild(li);
+  }
+  for (const ev of body.events.slice(-20).reverse()) {
+    const li = document.createElement("li");
+    if (ev.event === "fire") {
+      li.textContent =
+        `${ev.utc} — tag ${ev.tag}, ${ev.seconds} s in zone ` +
+        `(${ev.source}), frame ${ev.frame} — Slack: ${ev.slack}`;
+    } else if (ev.event === "rearm") {
+      li.textContent = `${ev.utc} — re-armed` +
+        (ev.frame === null || ev.frame === undefined ? "" : `, frame ${ev.frame}`);
+    } else {
+      li.textContent = `${ev.utc} — ${ev.message || ev.event}`;
+    }
+    list.appendChild(li);
+  }
+}
+
+async function refreshAlert() {
+  applyAlert(await jsonFetch("/api/alert"));
+}
+
+function alertAct(promise) {
+  return promise
+    .then((body) => {
+      showError("");
+      applyAlert(body);
+    })
+    .catch((e) => showError(e.message));
+}
+
+el("alert-enabled").addEventListener("change", () =>
+  alertAct(alertJson("/api/alert", "PUT", { enabled: el("alert-enabled").checked }))
+);
+for (const [id, [key, kind]] of Object.entries(ALERT_FIELDS)) {
+  el(id).addEventListener("change", () => {
+    const raw = el(id).value;
+    if (kind === "number" && (raw.trim() === "" || Number.isNaN(Number(raw)))) {
+      showError(`${key}: "${raw}" is not a number.`);
+      refreshAlert().catch(() => {});
+      return;
+    }
+    const value = kind === "number" ? Number(raw) : raw;
+    alertAct(alertJson("/api/alert", "PUT", { [key]: value })).then(() =>
+      refreshAlert().catch(() => {})
+    );
+  });
+}
+
+// Fewest points each shape needs; an ellipse is fitted through points
+// clicked around its edge, so four fix an upright one exactly.
+const SHAPE_MIN = { rect: 2, ellipse: 4, polygon: 3 };
+
+function drawingHint(state) {
+  if (!state) return "";
+  const n = state.points.length;
+  if (state.shape === "rect") return n ? "click the opposite corner" : "click a corner";
+  const need = SHAPE_MIN[state.shape];
+  const what = state.shape === "ellipse" ? "points around the edge" : "corners";
+  return n >= need
+    ? `${n} ${what} — click more or press Finish shape`
+    : `click ${what} (${n} of at least ${need})`;
+}
+
+function setDrawing(state) {
+  alertDrawing = state;
+  el("video").classList.remove("drawing");
+  if (state) el("video").classList.add("drawing");
+  el("alert-draw-btn").textContent = state ? "Cancel drawing" : "Draw zone";
+  el("alert-drawing").textContent = drawingHint(state);
+  renderOverlay();
+}
+
+el("alert-draw-btn").addEventListener("click", () => {
+  if (alertDrawing) {
+    setDrawing(null);
+    return;
+  }
+  if (!alertImageSize) {
+    showError("Start a session first to draw the zone");
+    return;
+  }
+  showError("");
+  setDrawing({ shape: el("alert-shape").value, points: [], hover: null });
+});
+
+function finishZone() {
+  const zone = { shape: alertDrawing.shape, points: alertDrawing.points };
+  setDrawing(null);
+  return alertAct(alertJson("/api/alert/zone", "PUT", { zone }));
+}
+
+// The picture inside the <img> box. Normally they coincide, but in
+// fullscreen the stream is shown with object-fit: contain, so a picture
+// of another shape than the screen has bars on two sides.
+function pictureRect(img) {
+  const boxW = img.clientWidth;
+  const boxH = img.clientHeight;
+  const ratio = alertImageSize[0] / alertImageSize[1];
+  if (boxW / boxH > ratio) {
+    const w = boxH * ratio;
+    return { x: (boxW - w) / 2, y: 0, w, h: boxH };
+  }
+  const h = boxW / ratio;
+  return { x: 0, y: (boxH - h) / 2, w: boxW, h };
+}
+
+// A mouse event as full-resolution image pixels, or null off the picture.
+function imagePoint(e) {
+  const img = el("video");
+  if (!img.clientWidth || !img.clientHeight) return null;
+  const pic = pictureRect(img);
+  const fx = (e.offsetX - pic.x) / pic.w;
+  const fy = (e.offsetY - pic.y) / pic.h;
+  if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return null; // a click on a bar
+  return [fx * alertImageSize[0], fy * alertImageSize[1]];
+}
+
+// Draws the clicks over the picture while a zone is being drawn: a dot
+// per click, the outline so far, and a line to the cursor. The server
+// draws the finished zone into the stream itself.
+function renderOverlay() {
+  const svg = el("zone-overlay");
+  if (!alertDrawing || !alertImageSize) {
+    svg.innerHTML = "";
+    return;
+  }
+  const [w, h] = alertImageSize;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+  const r = Math.max(w, h) / 160;
+  const stroke = 'vector-effect="non-scaling-stroke" stroke-width="2"';
+  const pts = alertDrawing.points.slice();
+  const hover = alertDrawing.hover;
+  let shapes = "";
+  if (alertDrawing.shape === "rect" && pts.length === 1 && hover) {
+    const [x0, y0] = pts[0];
+    shapes =
+      `<rect class="edge" ${stroke} x="${Math.min(x0, hover[0])}" ` +
+      `y="${Math.min(y0, hover[1])}" width="${Math.abs(hover[0] - x0)}" ` +
+      `height="${Math.abs(hover[1] - y0)}"/>`;
+  } else if (pts.length) {
+    // An ellipse is fitted through its points, so a line to the cursor
+    // would only add a spike; the other shapes show where the next
+    // corner would go.
+    const line = hover && alertDrawing.shape !== "ellipse" ? pts.concat([hover]) : pts;
+    // An ellipse's points are on its edge, not corners: join them in
+    // angle order around their centre so the sketch reads as a loop.
+    if (alertDrawing.shape === "ellipse" && line.length > 2) {
+      const cx = line.reduce((a, p) => a + p[0], 0) / line.length;
+      const cy = line.reduce((a, p) => a + p[1], 0) / line.length;
+      line.sort(
+        (a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx)
+      );
+    }
+    const tag = alertDrawing.shape === "rect" ? "polyline" : "polygon";
+    shapes =
+      `<${tag} class="edge" ${stroke} points="` +
+      line.map((p) => `${p[0]},${p[1]}`).join(" ") + '"/>';
+  }
+  const dots = pts
+    .map((p) => `<circle class="pt" ${stroke} cx="${p[0]}" cy="${p[1]}" r="${r}"/>`)
+    .join("");
+  svg.innerHTML = shapes + dots;
+}
+
+el("video").addEventListener("click", (e) => {
+  if (!alertDrawing || !alertImageSize) return;
+  const point = imagePoint(e);
+  if (!point) return;
+  alertDrawing.points.push(point);
+  if (alertDrawing.shape === "rect" && alertDrawing.points.length === 2) {
+    finishZone();
+    return;
+  }
+  el("alert-drawing").textContent = drawingHint(alertDrawing);
+  renderOverlay();
+});
+
+el("video").addEventListener("mousemove", (e) => {
+  if (!alertDrawing || !alertImageSize) return;
+  alertDrawing.hover = imagePoint(e);
+  renderOverlay();
+});
+
+el("video").addEventListener("mouseleave", () => {
+  if (!alertDrawing) return;
+  alertDrawing.hover = null;
+  renderOverlay();
+});
+
+el("alert-close-btn").addEventListener("click", () => {
+  if (!alertDrawing || alertDrawing.shape === "rect") {
+    showError("Choose an ellipse or a polygon and press Draw zone first.");
+    return;
+  }
+  const need = SHAPE_MIN[alertDrawing.shape];
+  if (alertDrawing.points.length < need) {
+    const article = alertDrawing.shape === "ellipse" ? "An" : "A";
+    showError(`${article} ${alertDrawing.shape} needs at least ${need} points.`);
+    return;
+  }
+  finishZone();
+});
+
+el("alert-clear-btn").addEventListener("click", () => {
+  setDrawing(null);
+  return alertAct(alertJson("/api/alert/zone", "PUT", { zone: null }));
+});
+el("alert-rearm-btn").addEventListener("click", () =>
+  alertAct(alertJson("/api/alert/rearm", "POST"))
+);
+for (const [id, verb] of [["alert-save-btn", "save"], ["alert-load-btn", "load"]]) {
+  el(id).addEventListener("click", async () => {
+    const path = await pickFile(
+      "alert-file",
+      verb === "save" ? "save" : "open",
+      verb === "save" ? "Save the zone" : "Load a zone"
+    );
+    if (!path) return;
+    return alertAct(alertJson(`/api/alert/${verb}`, "POST", { path }));
+  });
+}
+
+refreshAlert().catch(() => {});

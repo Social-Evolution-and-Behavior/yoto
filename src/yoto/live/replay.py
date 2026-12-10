@@ -34,12 +34,8 @@ from yoto.live.track import TRACK_DEFAULTS, TrackConfig, TrackEstimator
 #: only; resolution below is per-field and order-independent.
 _TRACK_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("horizon_s", "track_horizon_s", "yoto_track_horizon_s"),
-    ("window", "track_window", "yoto_track_window"),
     ("max_speed", "track_max_speed", "yoto_track_max_speed"),
     ("fill", "track_fill", "yoto_track_fill"),
-    ("fill_multiplier", "track_fill_multiplier", "yoto_track_fill_multiplier"),
-    ("fill_max_chain", "track_fill_max_chain", "yoto_track_fill_max_chain"),
-    ("fill_max_drift", "track_fill_max_drift", "yoto_track_fill_max_drift"),
     ("no_interpolation", "no_interpolation", "yoto_track_no_interpolation"),
 )
 

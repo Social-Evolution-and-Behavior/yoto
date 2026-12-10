@@ -389,3 +389,122 @@ def test_an_empty_session_still_writes_an_empty_frames_table(tmp_path):
     frames = pd.read_pickle(sink.frames_pkl)
     assert list(frames.columns) == ["timestamp"]
     assert len(frames) == 0
+
+
+# -- classifier logits ---------------------------------------------------------
+
+
+class _Clf:
+    path = "/models/fake_tag_classifier.pt"
+    family = "tag36h11"
+    n_ids = 587
+    n_logits = 37
+
+
+def _clf_result(frame: int, n_boxes: int):
+    import numpy as np
+
+    rows = []
+    for k in range(n_boxes):
+        r = _yolo_row(frame)
+        r["decoded"] = k == 0
+        r["tag_id"] = 7 if k == 0 else None
+        r["clf_tag_id"] = 7
+        r["clf_confidence"] = 0.9
+        r["clf_tag_prob"] = 0.99
+        r["clf_bit_margin"] = 3.0
+        r["clf_tag_logit"] = 5.0
+        rows.append(r)
+    logits = np.full((n_boxes, 37), frame + 0.5, np.float16)
+    return FrameResult(frame, float(frame), [], rows, clf_logits=logits)
+
+
+def _check_logits(sink):
+    import numpy as np
+
+    from yoto.io import strip_pickle_ext
+    from yoto.tag_decode import load_verification_logits
+
+    yolo = pd.read_pickle(sink.final_pkl[: -len(".pkl.zst")] + "_yolo.pkl.zst")
+    z = np.load(strip_pickle_ext(sink.final_pkl) + "_clf_logits.npz")
+    assert z["logits"].shape == (len(yolo), 37)
+    assert list(z["frame"]) == list(yolo.index)
+    assert str(z["model"]) == _Clf.path and str(z["family"]) == "tag36h11"
+    assert int(z["n_ids"]) == 587
+    # Row k carries its own frame's logits.
+    assert list(z["logits"][:, 0].astype(float)) == [f + 10.5 for f in yolo.index]
+    assert "clf_confidence" in yolo.columns
+    mask = ~yolo["decoded"].astype(bool).to_numpy()
+    logits, codebook = load_verification_logits(sink.final_pkl, yolo, mask)
+    assert logits is not None and codebook is not None
+    assert logits.shape[0] == int(mask.sum())
+
+
+def test_pickle_sink_writes_clf_logits_aligned(tmp_path):
+    sink = _make_sink(tmp_path, flush_interval=1e9, clf=_Clf())
+    for f, n in ((10, 2), (11, 0), (12, 3)):
+        sink.handle(_clf_result(f, n))
+    sink.close()
+    _check_logits(sink)
+
+
+def test_pickle_sink_clf_logits_survive_parts(tmp_path):
+    sink = _make_sink(tmp_path, flush_interval=0.0, clf=_Clf())
+    for f, n in ((10, 2), (11, 0), (12, 3)):
+        sink.handle(_clf_result(f, n))
+    assert any(p.endswith("_clf_logits.npz") for p in os.listdir(tmp_path / "parts"))
+    sink.close()
+    _check_logits(sink)
+
+
+def test_pickle_sink_drops_logits_with_rows(tmp_path):
+    import numpy as np
+
+    from yoto.io import strip_pickle_ext
+
+    sink = _make_sink(tmp_path, flush_interval=1e9, clf=_Clf(), max_buffered_rows=4)
+    for f, n in ((10, 2), (11, 2), (12, 3)):
+        sink.handle(_clf_result(f, n))
+    sink.close()
+    yolo = pd.read_pickle(sink.final_pkl[: -len(".pkl.zst")] + "_yolo.pkl.zst")
+    z = np.load(strip_pickle_ext(sink.final_pkl) + "_clf_logits.npz")
+    assert len(yolo) == 4 == len(z["logits"])
+    assert list(z["frame"]) == list(yolo.index)
+
+
+def test_pickle_sink_without_classifier_writes_no_logits(tmp_path):
+    from yoto.io import strip_pickle_ext
+
+    sink = _make_sink(tmp_path, flush_interval=1e9)
+    sink.handle(_result(3))
+    sink.close()
+    assert not os.path.exists(strip_pickle_ext(sink.final_pkl) + "_clf_logits.npz")
+
+
+def test_failed_logits_write_never_duplicates_rows(tmp_path, monkeypatch):
+    import numpy as np
+
+    import yoto.live.sinks as sinks_mod
+    from yoto.io import strip_pickle_ext
+
+    real = sinks_mod.np.savez
+    state = {"fail": 1}
+
+    def flaky(*a, **k):
+        if state["fail"]:
+            state["fail"] -= 1
+            raise OSError("disk full")
+        return real(*a, **k)
+
+    monkeypatch.setattr(sinks_mod.np, "savez", flaky)
+    sink = _make_sink(tmp_path, flush_interval=0.0, clf=_Clf())
+    for f, n in ((10, 2), (11, 1), (12, 3)):
+        try:
+            sink.handle(_clf_result(f, n))
+        except OSError:
+            pass
+    sink.close()
+    yolo = pd.read_pickle(sink.final_pkl[: -len(".pkl.zst")] + "_yolo.pkl.zst")
+    z = np.load(strip_pickle_ext(sink.final_pkl) + "_clf_logits.npz")
+    assert len(yolo) == len(z["logits"]) == 6
+    assert list(z["frame"]) == list(yolo.index)

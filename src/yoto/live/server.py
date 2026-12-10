@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -70,8 +70,30 @@ class _ViewBody(BaseModel):
     show_ids: bool | None = None
 
 
+class _TagBody(BaseModel):
+    tag_id: int
+
+
 class _ParamsBody(BaseModel):
     model_config = {"extra": "allow"}
+
+
+class _AlertZoneBody(BaseModel):
+    #: ``{"shape": "rect"|"ellipse"|"polygon", "points": [[x, y], ...]}``
+    #: in full-resolution image pixels, or ``None`` to clear the zone.
+    zone: dict[str, Any] | None = None
+
+
+class _FileDialogBody(BaseModel):
+    #: Where the dialog starts: a file to propose, or a folder.
+    path: str | None = None
+    mode: Literal["save", "open"] = "save"
+    title: str = "yoto file"
+
+
+class _AlertFileBody(BaseModel):
+    #: A file on the yoto machine; shared by the zone and parameter files.
+    path: str
 
 
 class _UnlockBody(BaseModel):
@@ -171,6 +193,7 @@ def build_app(
     *,
     api_key_file: str | None = None,
     probe_webcams: bool = True,
+    alert: Any | None = None,
 ) -> FastAPI:
     app = FastAPI()
     app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
@@ -293,6 +316,33 @@ def build_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return JSONResponse({"path": chosen, "cancelled": chosen is None})
 
+    @app.post("/api/files/dialog")
+    def file_dialog(request: Request, body: _FileDialogBody) -> JSONResponse:
+        """Open the desktop's save or open dialog for a zone/parameter file.
+
+        Loopback only, for the same reason as the folder dialog; a refusal
+        (409) tells the page to use the typed path instead.
+        """
+        from yoto.live.folder_dialog import choose_file
+
+        client = request.client.host if request.client else None
+        if client not in LOOPBACK_HOSTS:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "A file dialog would open on the machine running yoto, "
+                    "which is not the one you are browsing from — type the "
+                    "path instead."
+                ),
+            )
+        try:
+            chosen = choose_file(
+                body.path or None, save=body.mode == "save", title=body.title
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse({"path": chosen, "cancelled": chosen is None})
+
     @app.get("/api/view")
     def get_view() -> JSONResponse:
         return JSONResponse(
@@ -316,6 +366,54 @@ def build_app(
         if body.show_ids is not None:
             view.show_ids = body.show_ids
         return JSONResponse(_view_state())
+
+    # -- zone alert ---------------------------------------------------------
+
+    def _alert_call(action: Callable[[Any], None]) -> JSONResponse:
+        """Run *action* on the alert controller; its refusals become 400s."""
+        if alert is None:
+            raise HTTPException(status_code=404, detail="No zone alert here.")
+        try:
+            action(alert)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(alert.describe())
+
+    @app.get("/api/alert")
+    def get_alert() -> JSONResponse:
+        return _alert_call(lambda a: None)
+
+    @app.put("/api/alert")
+    def put_alert(body: _ParamsBody) -> JSONResponse:
+        changes = body.model_dump()
+        return _alert_call(lambda a: a.update(changes))
+
+    @app.put("/api/alert/zone")
+    def put_alert_zone(body: _AlertZoneBody) -> JSONResponse:
+        return _alert_call(lambda a: a.set_zone(body.zone))
+
+    @app.post("/api/alert/rearm")
+    def alert_rearm() -> JSONResponse:
+        return _alert_call(lambda a: a.rearm())
+
+    @app.post("/api/alert/save")
+    def alert_save(body: _AlertFileBody) -> JSONResponse:
+        return _alert_call(lambda a: a.save(body.path))
+
+    @app.post("/api/alert/load")
+    def alert_load(body: _AlertFileBody) -> JSONResponse:
+        return _alert_call(lambda a: a.load(body.path))
+
+    @app.post("/api/track/admitted/remove")
+    def admitted_remove(body: _TagBody) -> JSONResponse:
+        done = manager.remove_admitted(body.tag_id)
+        if done is None:
+            raise HTTPException(status_code=409, detail="No session is running.")
+        if not done:
+            raise HTTPException(
+                status_code=404, detail=f"Tag {body.tag_id} was not admitted."
+            )
+        return JSONResponse(manager.status()._asdict())
 
     @app.get("/api/params")
     def get_params() -> JSONResponse:
@@ -348,6 +446,48 @@ def build_app(
         if needs_rebuild:
             manager.request_detector_rebuild()
         return JSONResponse(manager.params.describe())
+
+    @app.post("/api/params/save")
+    def params_save(body: _AlertFileBody) -> JSONResponse:
+        """Write every parameter to a JSON file on the yoto machine."""
+        from yoto.live.paramfile import save_params_file
+
+        try:
+            path = save_params_file(manager.params, body.path)
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        out = manager.params.describe()
+        out["saved"] = path
+        return JSONResponse(out)
+
+    @app.post("/api/params/load")
+    def params_load(body: _AlertFileBody) -> JSONResponse:
+        """Apply a saved parameter file, or any AprilTag preset file.
+
+        All or nothing, like a preset — except the YOLO weights, which a
+        running process cannot swap; those are reported in ``notes``.
+        """
+        from yoto.live.paramfile import read_params_file
+
+        try:
+            values = read_params_file(body.path)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        st = manager.status()
+        try:
+            needs_rebuild, notes = manager.params.load_values(
+                values, frame=st.processed if st.running else None
+            )
+        except ParamsLockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ParamValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if needs_rebuild:
+            manager.request_detector_rebuild()
+        out = manager.params.describe()
+        out["rebuild"] = manager.detector_state()
+        out["notes"] = notes
+        return JSONResponse(out)
 
     #: The preset name that means "no preset at all".  Not a file: it is
     #: the chain as yoto ships, which is what an operator leaving IR mode

@@ -36,7 +36,7 @@ tracks first, independent passes merged conservatively).
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -96,7 +96,14 @@ def tag_angle(frame_data: pd.DataFrame, tag_id: Any) -> FloatArray:
     """
     if any((tag_id, k) not in frame_data.columns for k in _CORNERS):
         return np.full(len(frame_data.index), np.nan)
-    c = {k: frame_data[(tag_id, k)].to_numpy(float) for k in _CORNERS}
+    return quad_angle({k: frame_data[(tag_id, k)].to_numpy(float) for k in _CORNERS})
+
+
+def quad_angle(c: Any) -> Any:
+    """The "up" direction of quads given as a mapping of corner columns.
+
+    Works on scalars or arrays; shared by :func:`tag_angle` and live.
+    """
     ux = (c["c2x"] + c["c3x"] - c["c0x"] - c["c1x"]) / 2
     uy = (c["c2y"] + c["c3y"] - c["c0y"] - c["c1y"]) / 2
     return np.arctan2(uy, ux)
@@ -179,44 +186,96 @@ def _greedy_pairs(cost: FloatArray) -> list[tuple[int, int]]:
     return pairs
 
 
-def _track_pass(
-    x: FloatArray,
-    y: FloatArray,
-    t: IntArray,
-    frames: np.ndarray[Any, Any],
-    by_frame: dict[Any, tuple[FloatArray, IntArray]],
-    side: float,
-    forward: bool,
-    heading: FloatArray | None,
-    box_read: IntArray | None,
-    tag_ids: IntArray,
-) -> tuple[FloatArray, FloatArray, IntArray, IntArray]:
-    """One pass over the frames; returns filled ``x, y, ass, box`` arrays.
+class StepResult(NamedTuple):
+    """What one :meth:`MotionStepper.step` filled."""
 
-    *x, y, t* hold the decodes only.  ``box`` is the matched box id per cell
-    (-1 = none).  *box_read* gives, per box id, the tag the classifier
-    confidently reads it as (-1 = no confident read).
+    #: Tag columns filled this frame.
+    filled: IntArray
+    #: Per filled column: index of its box in this frame's *boxes*.
+    box: IntArray
+    #: Per filled column: its tag could reach only that box and that box
+    #: only that tag (one finite cost in the row and in the column).
+    unambiguous: np.ndarray[Any, np.dtype[np.bool_]]
+
+
+_EMPTY_STEP = StepResult(
+    np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0, bool)
+)
+
+
+class MotionStepper:
+    """The motion fill's per-frame step, with its per-tag state.
+
+    One frame at a time, in either direction.  ``clean`` runs it over a
+    whole video forward and backward (:func:`_track_pass`); ``yoto live``
+    runs it forward as frames arrive, so a fix here reaches both.
     """
-    n, m = x.shape
-    X, Y, T = x.copy(), y.copy(), t.copy()
-    box_of = np.full((n, m), -1, np.int64)
-    px = np.full(m, np.nan)
-    py = np.full(m, np.nan)
-    vx = np.zeros(m)
-    vy = np.zeros(m)
-    hd = np.full(m, np.nan)
-    last_seen = np.full(m, _NEVER)
-    # Consecutive sightings the velocity predicted (see
-    # MOTION_CONSISTENT_FRAC): trust in the velocity grows with them.  A
-    # decode does not reset it; a sighting the velocity did not predict does.
-    sightings = np.zeros(m, np.int64)
-    step = np.zeros(m)
-    misses = np.zeros(m, np.int64)
-    vmax = MOTION_VMAX_SIDES * side
-    gate0 = MOTION_GATE_SIDES * side
-    sgn = 1 if forward else -1
-    for i in range(n) if forward else range(n - 1, -1, -1):
-        dec = T[i] == ASS_TYPE_ORIGINAL
+
+    def __init__(self, n_tags: int, side: float, forward: bool = True) -> None:
+        self.side = float(side)
+        self.forward = forward
+        m = int(n_tags)
+        self.px = np.full(m, np.nan)
+        self.py = np.full(m, np.nan)
+        self.vx = np.zeros(m)
+        self.vy = np.zeros(m)
+        self.hd = np.full(m, np.nan)
+        self.last_seen = np.full(m, _NEVER)
+        # Consecutive sightings the velocity predicted (see
+        # MOTION_CONSISTENT_FRAC): trust in the velocity grows with them.  A
+        # decode does not reset it; a sighting the velocity did not predict does.
+        self.sightings = np.zeros(m, np.int64)
+        self.step_px = np.zeros(m)
+        self.misses = np.zeros(m, np.int64)
+
+    @property
+    def n_tags(self) -> int:
+        return len(self.px)
+
+    def add_tags(self, k: int) -> None:
+        """Append *k* fresh tag columns (live: a tag first seen mid-session)."""
+        if k <= 0:
+            return
+        self.px = np.concatenate([self.px, np.full(k, np.nan)])
+        self.py = np.concatenate([self.py, np.full(k, np.nan)])
+        self.vx = np.concatenate([self.vx, np.zeros(k)])
+        self.vy = np.concatenate([self.vy, np.zeros(k)])
+        self.hd = np.concatenate([self.hd, np.full(k, np.nan)])
+        self.last_seen = np.concatenate([self.last_seen, np.full(k, _NEVER)])
+        self.sightings = np.concatenate([self.sightings, np.zeros(k, np.int64)])
+        self.step_px = np.concatenate([self.step_px, np.zeros(k)])
+        self.misses = np.concatenate([self.misses, np.zeros(k, np.int64)])
+
+    def step(
+        self,
+        i: int,
+        dec_x: FloatArray,
+        dec_y: FloatArray,
+        boxes: FloatArray,
+        box_ids: IntArray,
+        heading: FloatArray | None = None,
+        box_read: IntArray | None = None,
+        tag_ids: IntArray | None = None,
+        decoded: np.ndarray[Any, np.dtype[np.bool_]] | None = None,
+    ) -> StepResult:
+        """Advance every track to frame *i*; fill from this frame's boxes.
+
+        *dec_x, dec_y* hold this frame's decodes (NaN elsewhere); *decoded*
+        overrides which columns count as decoded.  *boxes* are the frame's
+        undecoded box centres ``(k, 2)``, *box_ids* their ids, which index
+        *box_read* (per box id, the tag the classifier confidently reads it
+        as, -1 = none).  *heading* is this frame's body heading per tag.
+        """
+        px, py, vx, vy = self.px, self.py, self.vx, self.vy
+        hd, last_seen = self.hd, self.last_seen
+        sightings, step, misses = self.sightings, self.step_px, self.misses
+        side = self.side
+        vmax = MOTION_VMAX_SIDES * side
+        gate0 = MOTION_GATE_SIDES * side
+        sgn = 1 if self.forward else -1
+        result = _EMPTY_STEP
+
+        dec = np.isfinite(dec_x) if decoded is None else decoded
         live = np.isfinite(px)
         dt = np.abs(i - last_seen).astype(float)
         trust = (
@@ -229,7 +288,7 @@ def _track_pass(
         # A decode moves its track directly.
         jd = np.flatnonzero(dec)
         if len(jd):
-            zx, zy = X[i, jd], Y[i, jd]
+            zx, zy = dec_x[jd], dec_y[jd]
             cont = np.isfinite(px[jd]) & (dt[jd] <= MOTION_MATURITY)
             ddt = np.maximum(dt[jd], 1)
             pvx, pvy = vx[jd] * damp[jd], vy[jd] * damp[jd]
@@ -251,15 +310,14 @@ def _track_pass(
             last_seen[jd] = i
             misses[jd] = 0
             if heading is not None:
-                hd[jd] = heading[i, jd]
+                hd[jd] = heading[jd]
         cand = np.flatnonzero(live & ~dec)
         if len(cand) == 0:
-            continue
-        entry = by_frame.get(frames[i])
-        if entry is None or len(entry[0]) == 0:
+            return result
+        if len(boxes) == 0:
             misses[cand] += 1
         else:
-            boxes, ids = entry
+            ids = box_ids
             spd = np.hypot(vx[cand], vy[cand])
             cap = np.where(spd > vmax, vmax / np.maximum(spd, 1e-9), 1.0)
             rv = trust[cand] * cap
@@ -291,7 +349,7 @@ def _track_pass(
                         across / HEADING_GATE_LATERAL,
                     )
             cost = np.where(d <= gate[:, None], d / gate[:, None], np.inf)
-            if box_read is not None:
+            if box_read is not None and tag_ids is not None:
                 read = box_read[ids]
                 cost[
                     (read[None, :] >= 0) & (read[None, :] != tag_ids[cand][:, None])
@@ -309,9 +367,14 @@ def _track_pass(
                 # Live tracks near each box, minus the candidate itself.
                 others = near.sum(0)[None, :] - near[np.searchsorted(lv, cand)]
                 cost[others > 0] = np.inf
+            finite = np.isfinite(cost)
+            row_n, col_n = finite.sum(1), finite.sum(0)
             established = dt[cand] <= MOTION_MATURITY
             taken_r: set[int] = set()
             taken_c: set[int] = set()
+            out_j: list[int] = []
+            out_b: list[int] = []
+            out_u: list[bool] = []
             for group in (np.flatnonzero(established), np.flatnonzero(~established)):
                 if len(group) == 0:
                     continue
@@ -337,17 +400,68 @@ def _track_pass(
                         j
                     ] + MOTION_STEP_EMA * np.hypot(zx - px[j], zy - py[j]) / ddt
                     px[j], py[j], last_seen[j], misses[j] = zx, zy, i, 0
-                    X[i, j], Y[i, j], T[i, j] = zx, zy, ASS_TYPE_YOLO_INFERRED
-                    box_of[i, j] = int(ids[c])
+                    out_j.append(int(j))
+                    out_b.append(int(c))
+                    out_u.append(bool(row_n[r] == 1 and col_n[c] == 1))
                     taken_r.add(r)
                     taken_c.add(int(c))
             unmatched = [j for r, j in enumerate(cand) if r not in taken_r]
             if unmatched:
                 misses[unmatched] += 1
+            if out_j:
+                result = StepResult(
+                    np.asarray(out_j, np.int64),
+                    np.asarray(out_b, np.int64),
+                    np.asarray(out_u, bool),
+                )
         dead = live & (misses >= MOTION_MAX_MISSES)
         px[dead] = py[dead] = np.nan
         vx[dead] = vy[dead] = 0.0
         misses[dead] = sightings[dead] = 0
+        return result
+
+
+def _track_pass(
+    x: FloatArray,
+    y: FloatArray,
+    t: IntArray,
+    frames: np.ndarray[Any, Any],
+    by_frame: dict[Any, tuple[FloatArray, IntArray]],
+    side: float,
+    forward: bool,
+    heading: FloatArray | None,
+    box_read: IntArray | None,
+    tag_ids: IntArray,
+) -> tuple[FloatArray, FloatArray, IntArray, IntArray]:
+    """One pass over the frames; returns filled ``x, y, ass, box`` arrays.
+
+    *x, y, t* hold the decodes only.  ``box`` is the matched box id per cell
+    (-1 = none).  *box_read* gives, per box id, the tag the classifier
+    confidently reads it as (-1 = no confident read).
+    """
+    n, m = x.shape
+    X, Y, T = x.copy(), y.copy(), t.copy()
+    box_of = np.full((n, m), -1, np.int64)
+    stepper = MotionStepper(m, side, forward=forward)
+    no_boxes = (np.zeros((0, 2)), np.zeros(0, np.int64))
+    for i in range(n) if forward else range(n - 1, -1, -1):
+        dec = T[i] == ASS_TYPE_ORIGINAL
+        boxes, ids = by_frame.get(frames[i], no_boxes)
+        r = stepper.step(
+            i,
+            X[i],
+            Y[i],
+            boxes,
+            ids,
+            heading=None if heading is None else heading[i],
+            box_read=box_read,
+            tag_ids=tag_ids,
+            decoded=dec,
+        )
+        for j, c in zip(r.filled, r.box):
+            X[i, j], Y[i, j] = boxes[c]
+            T[i, j] = ASS_TYPE_YOLO_INFERRED
+            box_of[i, j] = int(ids[c])
     return X, Y, T, box_of
 
 

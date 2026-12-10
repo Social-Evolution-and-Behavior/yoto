@@ -31,6 +31,8 @@ from yoto.constants import (
     COL_CENTER_X,
     COL_CENTER_Y,
     CORNER_COLS,
+    LIVE_ALERT_ZONE_COLOR,
+    LIVE_ALERT_ZONE_THICKNESS,
 )
 from yoto.live.sinks import FrameResult
 from yoto.live.sources import LiveFrame
@@ -109,6 +111,10 @@ class ViewSink:
         #: cleared when the session ends.  A view outlives sessions, so
         #: this is per-session state on a process-lifetime object.
         self.estimator: Any | None = None
+
+        #: The zone alert controller (process lifetime, like the view).
+        #: Only its ``zone`` is read, to outline the zone on the stream.
+        self.alert: Any | None = None
 
         self._lock = threading.Lock()
         self._latest: np.ndarray[Any, Any] | None = None
@@ -327,6 +333,7 @@ class ViewSink:
             estimate_rows=scaled_estimates,
             names=self.names,
         )
+        self._draw_zone(image, scale)
 
         ok, buf = cv2.imencode(
             ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), int(self.quality)]
@@ -334,6 +341,50 @@ class ViewSink:
         if not ok:
             return None
         return bytes(buf)
+
+    def _draw_zone(self, image: np.ndarray[Any, Any], scale: int) -> None:
+        """Outline the alert zone, whatever the overlay toggles say.
+
+        Drawn on the already-resized image, so the line stays visible at
+        1/4 or 1/8 like the rest of the overlay.
+        """
+        try:
+            zone = getattr(self.alert, "zone", None)
+            if zone is None:
+                return
+            pts = np.array(zone.points, dtype=np.float64) / scale
+            if zone.shape == "polygon":
+                cv2.polylines(
+                    image,
+                    [np.round(pts).astype(np.int32)],
+                    True,
+                    LIVE_ALERT_ZONE_COLOR,
+                    LIVE_ALERT_ZONE_THICKNESS,
+                )
+                return
+            (x1, y1), (x2, y2) = pts[0], pts[1]
+            lo = (int(round(min(x1, x2))), int(round(min(y1, y2))))
+            hi = (int(round(max(x1, x2))), int(round(max(y1, y2))))
+            if zone.shape == "rect":
+                cv2.rectangle(
+                    image, lo, hi, LIVE_ALERT_ZONE_COLOR, LIVE_ALERT_ZONE_THICKNESS
+                )
+            else:
+                center = ((lo[0] + hi[0]) // 2, (lo[1] + hi[1]) // 2)
+                axes = ((hi[0] - lo[0]) // 2, (hi[1] - lo[1]) // 2)
+                cv2.ellipse(
+                    image,
+                    center,
+                    axes,
+                    0,
+                    0,
+                    360,
+                    LIVE_ALERT_ZONE_COLOR,
+                    LIVE_ALERT_ZONE_THICKNESS,
+                )
+        except Exception:
+            # Display only: a bad zone must never cost the frame.
+            logger.debug("Could not draw the alert zone", exc_info=True)
 
     def jpeg_frames(self, subscription: _Subscription | None = None) -> Iterator[bytes]:
         """Multipart MJPEG chunks, throttled to ``max_fps``.

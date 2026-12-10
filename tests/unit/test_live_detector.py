@@ -51,7 +51,7 @@ class _Build:
 
 def test_first_detector_is_built_eagerly():
     build = _Build()
-    h = DetectorHolder(_params(), "tag36ARTag", build=build)
+    h = DetectorHolder(_params(), build=build)
     try:
         assert h.current() == "detector-1"
         assert build.calls == 1
@@ -65,7 +65,7 @@ def test_a_burst_of_edits_coalesces_into_one_rebuild():
     # debounce by construction, not by timing margin. At 425 ms per real
     # rebuild, one rebuild per value would stall tracking for seconds.
     build = _Build()
-    h = DetectorHolder(_params(), "tag36ARTag", debounce=0.05, build=build)
+    h = DetectorHolder(_params(), debounce=0.05, build=build)
     try:
         for _ in range(10):
             h.request_rebuild()
@@ -81,7 +81,7 @@ def test_a_burst_of_edits_coalesces_into_one_rebuild():
 
 def test_current_never_blocks_during_a_rebuild_and_serves_the_old_detector():
     build = _Build(delay=0.3)
-    h = DetectorHolder(_params(), "tag36ARTag", debounce=0.01, build=build)
+    h = DetectorHolder(_params(), debounce=0.01, build=build)
     try:
         first = h.current()
         h.request_rebuild()
@@ -98,7 +98,7 @@ def test_current_never_blocks_during_a_rebuild_and_serves_the_old_detector():
 
 def test_a_failed_rebuild_keeps_the_old_detector():
     build = _Build()
-    h = DetectorHolder(_params(), "tag36ARTag", debounce=0.01, build=build)
+    h = DetectorHolder(_params(), debounce=0.01, build=build)
     try:
         first = h.current()
         build.fail = True
@@ -113,7 +113,7 @@ def test_a_failed_rebuild_keeps_the_old_detector():
 
 
 def test_close_is_idempotent_and_stops_the_worker():
-    h = DetectorHolder(_params(), "tag36ARTag", build=_Build())
+    h = DetectorHolder(_params(), build=_Build())
     h.close()
     h.close()
     assert h.rebuilding is False
@@ -141,7 +141,7 @@ def test_close_returns_before_a_slow_build_finishes_and_discards_its_result():
     # not keep close() waiting -- and once it finishes on its own, it must
     # not mutate a holder the caller believes is already closed.
     build = _SlowSecondBuild(delay=2.2)
-    h = DetectorHolder(_params(), "tag36ARTag", debounce=0.01, build=build)
+    h = DetectorHolder(_params(), debounce=0.01, build=build)
     first = h.current()
     h.request_rebuild()
     time.sleep(0.1)  # the slow rebuild is in flight
@@ -153,3 +153,23 @@ def test_close_returns_before_a_slow_build_finishes_and_discards_its_result():
     time.sleep(build.delay)
     assert h.rebuilds == 0
     assert h.current() == first
+
+
+def test_a_family_change_rebuilds_with_the_new_family():
+    seen = []
+
+    def build(apriltag_params, family):
+        seen.append(family)
+        return family
+
+    params = _params()
+    h = DetectorHolder(params, debounce=0.01, build=build)
+    try:
+        params.update({"tag_family": "tag25h9"})
+        h.request_rebuild()
+        deadline = time.monotonic() + 2.0
+        while h.current() != "tag25h9" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert seen == ["tag36ARTag", "tag25h9"]
+    finally:
+        h.close()

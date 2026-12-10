@@ -1979,8 +1979,100 @@ def test_the_provenance_block_carries_the_estimator_settings():
     attrs = _live_attrs(args, "40285542", "/data/run.mp4", params)
     assert attrs["yoto_track_horizon_s"] == 1.5
     assert attrs["yoto_track_fill"] is False
-    assert attrs["yoto_track_window"] == 3
     assert attrs["yoto_track_max_speed"] == 500.0
-    assert attrs["yoto_track_fill_multiplier"] == 2.0
-    assert attrs["yoto_track_fill_max_chain"] == 10
-    assert attrs["yoto_track_fill_max_drift"] == 5.0
+    assert attrs["yoto_track_fill_mode"] == "motion"
+    assert attrs["yoto_nb_tags"] is None
+    assert attrs["yoto_tag_classifier"] is None
+    assert attrs["yoto_clf_reads"] is True and attrs["yoto_clf_veto"] is True
+
+
+class _FakeSender:
+    def __init__(self):
+        self.sent = []
+
+    def start(self):
+        pass
+
+    def reload_token(self):
+        pass
+
+    def send(self, channel, text):
+        self.sent.append((channel, text))
+        return True
+
+    def status(self):
+        return {"state": "ok", "pending": 0}
+
+    def close(self, timeout=0.0):
+        pass
+
+
+def _tag_row(tag_id, cx, cy, half=10.0):
+    from yoto.constants import COL_CENTER_X, COL_CENTER_Y, CORNER_COLS
+
+    corners = [cx - half, cy + half, cx + half, cy + half]
+    corners += [cx + half, cy - half, cx - half, cy - half]
+    row = {"tag_id": tag_id, COL_CENTER_X: cx, COL_CENTER_Y: cy}
+    row.update(dict(zip(CORNER_COLS, corners)))
+    return row
+
+
+def _alert_session(monkeypatch, tmp_path, *, save):
+    from yoto.live.alert import AlertController
+    from yoto.live.manager import run_session
+
+    seen = {}
+
+    def _detect_tag(frame):
+        return FrameResult(
+            frame.frame_number, frame.timestamp, [_tag_row(7, 4.0, 4.0)], []
+        )
+
+    real = __import__("yoto.live.manager", fromlist=["x"])
+    original = real.run_live_session
+
+    def _spy(source, detect_fn, sinks, **kw):
+        seen["sinks"] = list(sinks)
+        return original(source, detect_fn, sinks, **kw)
+
+    monkeypatch.setattr(real, "run_live_session", _spy)
+    monkeypatch.setattr(
+        cli,
+        "_build_live_source_for",
+        lambda args, source, api_key=None: _StubSource(),
+    )
+    monkeypatch.setattr(cli, "_build_live_detect_fn", lambda a, p, h: _detect_tag)
+    sender = _FakeSender()
+    alert = AlertController(str(tmp_path / "token"), sender=sender)
+    alert.update({"enabled": True, "dwell_s": 0.5, "channel": "#t"})
+    alert.set_zone({"shape": "rect", "points": [[0, 0], [8, 8]]})
+    args = cli.build_parser().parse_args(
+        ["live", "0", "--max-frames", "4", "--output-dir", str(tmp_path)]
+    )
+    run_session(
+        args,
+        SessionSpec(source="0", save_tracking=save, output_dir=str(tmp_path)),
+        alert=alert,
+    )
+    return seen["sinks"], sender, alert
+
+
+def test_the_alert_sink_runs_right_after_the_estimator(monkeypatch, tmp_path):
+    from yoto.live.alert import AlertSink
+    from yoto.live.track import TrackEstimator
+
+    sinks, sender, _ = _alert_session(monkeypatch, tmp_path, save=False)
+    assert isinstance(sinks[0], TrackEstimator)
+    assert isinstance(sinks[1], AlertSink)
+    assert len(sender.sent) == 1
+    channel, text = sender.sent[0]
+    assert channel == "#t" and "Tag 7" in text
+
+
+def test_a_saving_session_writes_the_alert_csv_beside_the_pickle(monkeypatch, tmp_path):
+    _alert_session(monkeypatch, tmp_path, save=True)
+    csvs = list(tmp_path.rglob("*_alerts.csv"))
+    assert len(csvs) == 1
+    pkl_dir = {p.parent for p in tmp_path.rglob("*.pkl*")}
+    assert csvs[0].parent in pkl_dir
+    assert "fire" in csvs[0].read_text()

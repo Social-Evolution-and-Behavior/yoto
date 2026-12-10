@@ -27,25 +27,26 @@ DEFAULT_DEBOUNCE: float = 0.3
 class DetectorHolder:
     """The current AprilTag detector, replaceable at runtime.
 
-    Lifetime is the **session**, not the process: it owns a detector built
-    for one session's tag family and is closed with that session.
+    Lifetime is the **session**, not the process: it owns the session's
+    detector and is closed with that session.  The tag family is read from
+    the params on every build, so a family change is just another rebuild.
     """
 
     def __init__(
         self,
         params: LiveParams,
-        family: str,
         *,
         debounce: float = DEFAULT_DEBOUNCE,
         build: Callable[[dict[str, Any], str], Any] | None = None,
     ) -> None:
         self._params = params
-        self._family = family
         self._debounce = debounce
         self._build = build if build is not None else _default_build
 
         self._lock = threading.Lock()
-        self._detector = self._build(params.snapshot().apriltag_params, family)
+        self._detector = self._build(
+            params.snapshot().apriltag_params, params.tag_family
+        )
         self._deadline: float | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -126,7 +127,7 @@ class DetectorHolder:
     def _rebuild_once(self) -> None:
         snap = self._params.snapshot()
         try:
-            replacement = self._build(snap.apriltag_params, self._family)
+            replacement = self._build(snap.apriltag_params, self._params.tag_family)
         except Exception as exc:
             with self._lock:
                 if self._closed:

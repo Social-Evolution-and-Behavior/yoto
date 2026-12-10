@@ -593,11 +593,22 @@ def test_train_stage_alone_without_a_pool_says_what_to_run(tmp_path, capsys) -> 
     assert "run with --stages pool" in capsys.readouterr().out
 
 
+def test_train_classifier_dataname_defaults_like_every_command() -> None:
+    a = _train_classifier_args("/rec")
+    assert a.dataname == "_apriltagDetect14"
+
+
 def test_calibrate_needs_a_dataname(tmp_path, capsys) -> None:
     from yoto import cli
 
     a = _train_classifier_args(
-        str(tmp_path), "--stages", "calibrate", "--out-dir", str(tmp_path / "o")
+        str(tmp_path),
+        "--stages",
+        "calibrate",
+        "--out-dir",
+        str(tmp_path / "o"),
+        "--dataname",
+        "",
     )
     with pytest.raises(SystemExit):
         cli._run_train_classifier(a)

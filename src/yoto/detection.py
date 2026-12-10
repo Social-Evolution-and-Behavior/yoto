@@ -35,6 +35,7 @@ from tqdm import tqdm
 from ultralytics import YOLO
 
 from yoto._types import BBoxArray, GrayImage, Image as ImageType
+from yoto.constants import VIEW_COLOR_CLASSIFIED
 from yoto.constants import (
     CLF_LOGITS_SUFFIX,
     COL_BOX_X1,
@@ -978,7 +979,7 @@ def _draw_image_overlay(
     if show_ids:
         for row in estimate_rows or []:
             source = row.get("source")
-            if source not in ("yolo", "predicted"):
+            if source not in ("yolo", "predicted", "classified"):
                 continue
             cx = row.get(COL_CENTER_X)
             cy = row.get(COL_CENTER_Y)
@@ -989,6 +990,9 @@ def _draw_image_overlay(
                 # The colour already used for YOLO boxes, so a filled
                 # position reads as "this came from a box" with no legend.
                 colour = (255, 100, 0)
+                thickness = -1
+            elif source == "classified":
+                colour = VIEW_COLOR_CLASSIFIED
                 thickness = -1
             else:
                 colour = (0, 160, 0)

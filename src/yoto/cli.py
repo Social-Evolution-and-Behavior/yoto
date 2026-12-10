@@ -745,13 +745,10 @@ def _add_track_args(
         help=f"How long a tag may be extrapolated before it counts as "
         f"absent (default: {TRACK_DEFAULTS.horizon_s}).{note}",
     )
+    # Removed with the old live fill: accepted so old command lines still
+    # run, and ignored with a note (see _note_removed_track_flags).
     p.add_argument(
-        "--track-window",
-        type=int,
-        default=_default(d.window),
-        metavar="N",
-        help=f"Decodes the velocity is fitted over "
-        f"(default: {TRACK_DEFAULTS.window}).{note}",
+        "--track-window", type=int, default=None, metavar="N", help=argparse.SUPPRESS
     )
     p.add_argument(
         "--track-max-speed",
@@ -769,29 +766,32 @@ def _add_track_args(
         help="Fill gaps from undecoded YOLO boxes before extrapolating "
         f"(default: {TRACK_DEFAULTS.fill}).{note}",
     )
+    # Removed with the old live fill: accepted so old command lines still
+    # run, and ignored with a note (see _note_removed_track_flags).
     p.add_argument(
         "--track-fill-multiplier",
         type=float,
-        default=_default(d.fill_multiplier),
+        default=None,
         metavar="N",
-        help=f"Fill radius as a multiple of the median tag side "
-        f"(default: {TRACK_DEFAULTS.fill_multiplier}).{note}",
+        help=argparse.SUPPRESS,
     )
+    # Removed with the old live fill: accepted so old command lines still
+    # run, and ignored with a note (see _note_removed_track_flags).
     p.add_argument(
         "--track-fill-max-chain",
         type=int,
-        default=_default(d.fill_max_chain),
+        default=None,
         metavar="N",
-        help=f"Consecutive fills before the tag counts as absent "
-        f"(default: {TRACK_DEFAULTS.fill_max_chain}).{note}",
+        help=argparse.SUPPRESS,
     )
+    # Removed with the old live fill: accepted so old command lines still
+    # run, and ignored with a note (see _note_removed_track_flags).
     p.add_argument(
         "--track-fill-max-drift",
         type=float,
-        default=_default(d.fill_max_drift),
+        default=None,
         metavar="N",
-        help="How far a fill chain may travel from the last decode, in "
-        f"tag sides (default: {TRACK_DEFAULTS.fill_max_drift}).{note}",
+        help=argparse.SUPPRESS,
     )
     p.add_argument(
         "--no-interpolation",
@@ -808,6 +808,8 @@ def _add_track_args(
 
 def _add_live_parser(subparsers: argparse._SubParsersAction) -> None:
     """Register the ``live`` sub-command."""
+    from yoto.constants import LIVE_STATUS_TAIL_LINES
+
     p = subparsers.add_parser(
         "live",
         help="Run real-time YOLO + AprilTag tracking on a live camera",
@@ -931,6 +933,24 @@ def _add_live_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Print a status line every N processed frames (default: 30)",
     )
     p.add_argument(
+        "--nb-tags",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Optional: how many tags the experiment holds. Shows tags seen "
+        "and missing, and lets the classifier admit a tag AprilTag never "
+        "decodes (at most the missing number).",
+    )
+    p.add_argument(
+        "--status-lines",
+        type=int,
+        default=LIVE_STATUS_TAIL_LINES,
+        metavar="N",
+        help=f"Status lines kept on the terminal, redrawn in place (default: "
+        f"{LIVE_STATUS_TAIL_LINES}). 0 prints every line, which is also what "
+        "happens when the output goes to a file.",
+    )
+    p.add_argument(
         "--max-frames",
         type=int,
         default=None,
@@ -995,11 +1015,182 @@ def _add_live_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Probe local webcam indices when discovering cameras "
         "(default: True). Probing opens each device briefly.",
     )
+    p.add_argument(
+        "--params-file",
+        default=None,
+        metavar="PATH",
+        help="Parameter file saved from the live page (Save in the "
+        "Parameters panel), or any AprilTag preset file. Applied on top of "
+        "the other flags, so its values win; it can also set the tag family "
+        "and the YOLO weights.",
+    )
+    _add_alert_args(p)
     _add_detection_args(p)
+    # The shared help describes detect, where the classifier only records.
+    # In live it also gives positions and checks the fills.
+    for flag, text in (
+        (
+            "--tag-classifier",
+            "Tag classifier checkpoint. Reads every YOLO box, gives a position "
+            "to boxes AprilTag cannot read, checks the fills, and saves its "
+            "output next to the _yolo sidecar for clean. Runs on the GPU when "
+            "there is one, else on the CPU. Its tag family must match "
+            "--tag-family.",
+        ),
+        (
+            "--tag-classifier-tta",
+            "Average the classifier over four rotations of each crop "
+            "(default: the checkpoint's setting, which its cut-off was "
+            "calibrated under).",
+        ),
+    ):
+        p._option_string_actions[flag].help = text
     from yoto.live.track import TRACK_DEFAULTS
 
     _add_track_args(p, defaults=TRACK_DEFAULTS)
     p.set_defaults(func=_run_live)
+
+
+def _add_alert_args(p: argparse.ArgumentParser) -> None:
+    """The zone alert (Slack) flags of ``yoto live``.
+
+    Every setting is also editable on the page; an unset flag leaves the
+    controller's default (or the value from ``--alert-file``) alone.
+    """
+    from yoto.constants import (
+        LIVE_ALERT_CHANNEL,
+        LIVE_ALERT_DWELL_S,
+        LIVE_ALERT_REARM_BOX_CONF,
+        LIVE_ALERT_REARM_CHOICES,
+        LIVE_ALERT_REARM_EMPTY_S,
+        LIVE_ALERT_FILL_MIN_CONF,
+        LIVE_ALERT_TOKEN_FILE,
+    )
+
+    g = p.add_argument_group("zone alert (Slack)")
+    g.add_argument(
+        "--alert",
+        type=_str_to_bool,
+        default=None,
+        metavar="BOOL",
+        help="Send a Slack message when a tagged ant stays in the zone "
+        "(default: False; True when --alert-file is given). The zone is "
+        "drawn on the page or loaded with --alert-file.",
+    )
+    g.add_argument(
+        "--alert-file",
+        default=None,
+        metavar="PATH",
+        help="Zone + alert settings saved from the page (JSON). Loaded at "
+        "start; explicit --alert-* flags override its values.",
+    )
+    g.add_argument(
+        "--slack-token-file",
+        default=LIVE_ALERT_TOKEN_FILE,
+        metavar="PATH",
+        help="File holding the Slack Bot User OAuth Token (xoxb-…, scope "
+        f"chat:write; default: {LIVE_ALERT_TOKEN_FILE}). Keep it chmod 600.",
+    )
+    g.add_argument(
+        "--alert-channel",
+        default=None,
+        metavar="NAME",
+        help=f"Slack channel (default: {LIVE_ALERT_CHANNEL})",
+    )
+    g.add_argument(
+        "--alert-time-in-zone",
+        "--alert-dwell",
+        dest="alert_dwell",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help=f"Seconds in the zone before the message (default: {LIVE_ALERT_DWELL_S})",
+    )
+    g.add_argument(
+        "--alert-rearm",
+        choices=LIVE_ALERT_REARM_CHOICES,
+        default=None,
+        help="manual: a button on the page re-arms; auto: re-arm once the "
+        "zone has been empty for --alert-rearm-empty seconds (default: manual)",
+    )
+    g.add_argument(
+        "--alert-rearm-empty",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help=f"Empty-zone seconds before auto re-arm "
+        f"(default: {LIVE_ALERT_REARM_EMPTY_S})",
+    )
+    g.add_argument(
+        "--alert-ids",
+        default=None,
+        metavar="IDS",
+        help="Watch list, e.g. '12, 67, 100-110'. Empty: any tag (default).",
+    )
+    g.add_argument(
+        "--alert-fill-min-conf",
+        type=float,
+        default=None,
+        metavar="P",
+        help="A YOLO fill counts toward the time in zone only if unambiguous and "
+        f"at least this confident (default: {LIVE_ALERT_FILL_MIN_CONF})",
+    )
+    g.add_argument(
+        "--alert-rearm-box-conf",
+        type=float,
+        default=None,
+        metavar="P",
+        help="For auto re-arm, a YOLO box this confident in the zone means "
+        f"an ant is still there (default: {LIVE_ALERT_REARM_BOX_CONF})",
+    )
+
+
+def _build_alert_controller(args: argparse.Namespace) -> Any:
+    """The process-lifetime zone alert, from ``--alert-file`` then flags.
+
+    Exits with a readable message on a bad file or value, before any
+    camera is opened.
+    """
+    from yoto.live.alert import AlertController
+
+    alert = AlertController(os.path.expanduser(args.slack_token_file))
+    changes: dict[str, Any] = {}
+    for flag, key in (
+        ("alert_channel", "channel"),
+        ("alert_dwell", "dwell_s"),
+        ("alert_rearm", "rearm"),
+        ("alert_rearm_empty", "rearm_empty_s"),
+        ("alert_ids", "ids"),
+        ("alert_fill_min_conf", "fill_min_conf"),
+        ("alert_rearm_box_conf", "rearm_box_conf"),
+    ):
+        value = getattr(args, flag, None)
+        if value is not None:
+            changes[key] = value
+    enabled = args.alert if args.alert is not None else args.alert_file is not None
+    try:
+        if args.alert_file is not None:
+            alert.load(os.path.expanduser(args.alert_file))
+        if changes:
+            alert.update(changes)
+        if enabled:
+            alert.update({"enabled": True})
+    except ValueError as exc:
+        print(f"Error: zone alert: {exc}")
+        sys.exit(1)
+    if enabled:
+        state = alert.describe()
+        settings = state["settings"]
+        print(
+            f"Zone alert on: {settings['dwell_s']:g} s in the zone -> "
+            f"{settings['channel'] or '(no channel set)'}, "
+            f"re-arm {settings['rearm']}"
+            + ("" if state["zone"] else " — draw the zone on the page")
+        )
+        problem = state["slack"].get("problem")
+        if problem:
+            print(f"  Slack: {problem} — messages will not be sent until fixed")
+    return alert
 
 
 def _add_replay_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -1102,9 +1293,8 @@ def _live_attrs(
     to warn anyone — ``changed_midrun`` marks edits *during* a run, which
     an idle edit is not.
 
-    Only the values a live session cannot change — the tag family, the
-    YOLO weights and the preset the run started from — come from the
-    args.
+    Only the values a live session cannot change — the YOLO weights and
+    the preset the run started from — come from the args.
     """
     from datetime import datetime, timezone
 
@@ -1115,7 +1305,7 @@ def _live_attrs(
         "yoto_camera_serial": serial,
         "yoto_recording_filename": recording_filename,
         "yoto_preset": args.apriltag_preset,
-        "yoto_tag_family": args.tag_family,
+        "yoto_tag_family": params.tag_family,
         "yoto_no_enhance": bool(snap.apriltag_params.get("no_enhance", False)),
         "yoto_pad_ratio": snap.pad_ratio,
         "yoto_max_tag_id": snap.max_tag_id,
@@ -1125,13 +1315,20 @@ def _live_attrs(
         # loop acted on be recomputed offline from the recording — which
         # is why there is no per-frame prediction log.
         "yoto_track_horizon_s": track.horizon_s,
-        "yoto_track_window": track.window,
         "yoto_track_max_speed": track.max_speed,
         "yoto_track_fill": track.fill,
-        "yoto_track_fill_multiplier": track.fill_multiplier,
-        "yoto_track_fill_max_chain": track.fill_max_chain,
-        "yoto_track_fill_max_drift": track.fill_max_drift,
+        "yoto_track_fill_mode": "motion",
         "yoto_track_no_interpolation": track.no_interpolation,
+        "yoto_nb_tags": track.nb_tags,
+        "yoto_tag_classifier": getattr(
+            getattr(args, "live_classifier", None), "path", None
+        ),
+        "yoto_tag_classifier_tta": getattr(
+            getattr(args, "live_classifier", None), "tta", None
+        ),
+        "yoto_clf_reads": track.clf_reads,
+        "yoto_clf_veto": track.clf_veto,
+        "yoto_clf_min_conf": track.clf_min_conf,
         "yoto_live_started_utc": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -1178,6 +1375,35 @@ def _build_recording_watchdog(
     return _recording_finished
 
 
+_REMOVED_TRACK_FLAGS = (
+    "track_window",
+    "track_fill_multiplier",
+    "track_fill_max_chain",
+    "track_fill_max_drift",
+)
+
+
+def _note_removed_track_flags(args: argparse.Namespace) -> None:
+    for name in _REMOVED_TRACK_FLAGS:
+        if getattr(args, name, None) is not None:
+            print(
+                f"Note: --{name.replace('_', '-')} is no longer used "
+                "(live now uses clean's motion fill)"
+            )
+            setattr(args, name, None)
+
+
+def _live_classifier_problem(classifier: Any, tag_family: str) -> str | None:
+    """Why *classifier* cannot run with *tag_family*, or None."""
+    if classifier.family and classifier.family != tag_family:
+        return (
+            f"the tag classifier reads {classifier.family} tags but the "
+            f"session decodes {tag_family}; use the classifier trained for "
+            f"{tag_family}, or set --tag-family {classifier.family}"
+        )
+    return None
+
+
 def _build_live_params(args: argparse.Namespace) -> LiveParams:
     """Build the process-lifetime parameter object from the CLI args.
 
@@ -1189,6 +1415,17 @@ def _build_live_params(args: argparse.Namespace) -> LiveParams:
     from yoto.detection import _build_apriltag_params_simple
     from yoto.live.params import PARAM_SPEC, LiveParams
     from yoto.live.track import TrackConfig
+
+    # The weights are loaded from ``args`` each session, so a file that
+    # names other weights has to set them there, before anything reads them.
+    file_values: dict[str, Any] | None = None
+    if getattr(args, "params_file", None):
+        from yoto.live.paramfile import read_params_file
+
+        file_values = read_params_file(args.params_file)
+        weights = file_values.pop("yolo_weights", None)
+        if weights:
+            args.yoloweights = weights
 
     apriltag_params = _build_apriltag_params_simple()
     if args.apriltag_preset is not None:
@@ -1213,18 +1450,17 @@ def _build_live_params(args: argparse.Namespace) -> LiveParams:
     if max_tag_id is None:
         max_tag_id = default_max_tag_id_for_family(args.tag_family)
 
+    _note_removed_track_flags(args)
     track_config = TrackConfig(
         horizon_s=args.track_horizon_s,
-        window=args.track_window,
         max_speed=args.track_max_speed,
         fill=args.track_fill,
-        fill_multiplier=args.track_fill_multiplier,
-        fill_max_chain=args.track_fill_max_chain,
-        fill_max_drift=args.track_fill_max_drift,
         no_interpolation=bool(getattr(args, "no_interpolation", False)),
+        nb_tags=getattr(args, "nb_tags", None),
     )
+    classifier = getattr(args, "live_classifier", None)
 
-    return LiveParams(
+    params = LiveParams(
         apriltag_params,
         conf=args.conf,
         iou=args.iou,
@@ -1238,7 +1474,11 @@ def _build_live_params(args: argparse.Namespace) -> LiveParams:
         yolo_weights=args.yoloweights,
         no_yolo=bool(getattr(args, "no_yolo", False)),
         track=track_config,
+        clf_min_conf=None if classifier is None else classifier.threshold,
     )
+    if file_values is not None:
+        params.load_values(file_values)
+    return params
 
 
 def _load_live_model(args: argparse.Namespace) -> Any:
@@ -1290,6 +1530,11 @@ def _build_live_detect_fn(
         return model_box[0]
 
     params.on_enable_yolo = _yolo_model
+    # The tag classifier, loaded once per process in _run_live (None = off).
+    # It needs every box with its coordinates, so with it the _yolo rows are
+    # always built, whatever --save-yolo says.
+    classifier = getattr(args, "live_classifier", None)
+    want_boxes = bool(args.save_yolo or classifier is not None)
 
     def detect_full(frame: Any) -> Any:
         snap = params.snapshot()
@@ -1324,7 +1569,7 @@ def _build_live_detect_fn(
             task="detect",
         )[0]
         boxes_np = result.boxes.xyxy.cpu().numpy()
-        confs_np = result.boxes.conf.cpu().numpy() if args.save_yolo else None
+        confs_np = result.boxes.conf.cpu().numpy() if want_boxes else None
         height, width = frame.image.shape[0], frame.image.shape[1]
         detection_rows, _quads, yolo_rows = _process_frame_cpu(
             frame.frame_number,
@@ -1339,12 +1584,16 @@ def _build_live_detect_fn(
             max_offset_ratio=snap.max_offset_ratio,
             max_tag_id=snap.max_tag_id,
             silence_ids=snap.silence_ids,
-            save_yolo=args.save_yolo,
+            save_yolo=want_boxes,
             save_quads=False,
             min_crop_px=args.min_crop_px,
         )
+        logits = None
+        if classifier is not None:
+            logits = classifier.classify(frame.image, yolo_rows)
+            classifier.record_agreement(yolo_rows, snap.clf_min_conf)
         return FrameResult(
-            frame.frame_number, frame.timestamp, detection_rows, yolo_rows
+            frame.frame_number, frame.timestamp, detection_rows, yolo_rows, logits
         )
 
     def detect(frame: Any) -> Any:
@@ -1354,6 +1603,7 @@ def _build_live_detect_fn(
             return detect_full(frame)
         return detect_yolo(frame, snap)
 
+    detect.classifier = classifier  # type: ignore[attr-defined]
     return detect
 
 
@@ -1365,6 +1615,11 @@ def _run_live(args: argparse.Namespace) -> None:
     from yoto.exceptions import YotoError
     from yoto.live.manager import SessionManager, SessionSpec, run_session
 
+    from yoto.live.console import watch_terminal
+
+    # Before logging is set up, so log messages are seen by the status
+    # block and never erased by its redraw.
+    watch_terminal()
     _configure_logging(args.debug)
     args.dataname = _normalize_dataname(args.dataname)
 
@@ -1474,13 +1729,52 @@ def _run_live(args: argparse.Namespace) -> None:
                 "Stop control in the live view, or the Motif interface."
             )
 
+    # One for the whole process, like the params: the zone and the armed
+    # state outlive any single session.  Built before a camera is opened
+    # so a bad --alert-file or value fails first.
+    alert = _build_alert_controller(args)
+    # The tag classifier, once per process, before the parameters: its
+    # calibrated cut-off is the cut-off's starting value.
+    args.live_classifier = None
+    if getattr(args, "tag_classifier", None):
+        from yoto.live.classifier import LiveClassifier
+
+        try:
+            args.live_classifier = LiveClassifier(
+                args.tag_classifier, tta=args.tag_classifier_tta
+            )
+        except Exception as exc:  # noqa: BLE001 - any load failure is fatal
+            print(f"Error: --tag-classifier {args.tag_classifier}: {exc}")
+            sys.exit(1)
+    # Likewise built once and early, so a bad --params-file fails here.
+    try:
+        params = _build_live_params(args)
+    except (OSError, ValueError, YotoError) as exc:
+        print(f"Error: parameters: {exc}")
+        sys.exit(1)
+    clf = args.live_classifier
+    if clf is not None:
+        problem = _live_classifier_problem(clf, params.tag_family)
+        if problem:
+            print(f"Error: {problem}")
+            sys.exit(1)
+        cut = params.snapshot().clf_min_conf
+        print(
+            f"Classifier: {clf.path} ({clf.family}, cut-off {cut:.4f}, "
+            f"on {'GPU' if clf.on_gpu else 'CPU'})"
+        )
+    if getattr(args, "params_file", None):
+        print(
+            f"Parameters from {args.params_file} "
+            f"(tag family {params.tag_family}, weights {args.yoloweights})"
+        )
+
     if not args.serve:
         spec = SessionSpec(
             source=args.source,
             save_tracking=args.save_tracking,
             output_dir=args.output_dir,
         )
-        params = _build_live_params(args)
         recording: dict[str, str | None] = {}
 
         def _capture_motif(
@@ -1502,12 +1796,14 @@ def _run_live(args: argparse.Namespace) -> None:
                     on_output=_announce,
                     params=params,
                     on_motif=_capture_motif,
+                    alert=alert,
                 )
             except YotoError as exc:
                 print(f"Error: {exc}")
                 sys.exit(1)
         finally:
             _notice(recording.get("filename"))
+            alert.shutdown()
         _summary(stats)
         return
 
@@ -1521,8 +1817,8 @@ def _run_live(args: argparse.Namespace) -> None:
 
     view = ViewSink(scale=args.view_scale, quality=args.view_quality)
     view.names = science_names
-    params = _build_live_params(args)
-    manager = SessionManager(args, view=view, params=params)
+    view.alert = alert
+    manager = SessionManager(args, view=view, params=params, alert=alert)
     # The browser shows the output path, but an operator watching the
     # terminal must see it too — the served path used to swallow it.
     manager.on_output = _announce
@@ -1531,6 +1827,7 @@ def _run_live(args: argparse.Namespace) -> None:
         view,
         api_key_file=args.api_key_file,
         probe_webcams=args.probe_webcams,
+        alert=alert,
     )
     # An explicit --port is honoured exactly; without one, walk up from
     # the default so a docs server (or a previous run) on the way does
@@ -1612,6 +1909,7 @@ def _run_live(args: argparse.Namespace) -> None:
     # Terminal, unlike the per-session close() the session loop calls:
     # the process is exiting, so the view is retired for good.
     view.shutdown()
+    alert.shutdown()
 
 
 def _run_single_video(
@@ -5365,8 +5663,8 @@ def _add_train_classifier_parser(subparsers: argparse._SubParsersAction) -> None
     )
     p.add_argument(
         "--dataname",
-        default=None,
-        help="Detect dataname of the calibration video (needed by calibrate)",
+        default="_apriltagDetect14",
+        help="Detect dataname of the calibration video " "(default: _apriltagDetect14)",
     )
     p.add_argument(
         "--precision",

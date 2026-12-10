@@ -14,6 +14,7 @@ import os
 import time
 from typing import Any, NamedTuple, Protocol
 
+import numpy as np
 import pandas as pd
 
 from yoto.constants import (
@@ -66,6 +67,9 @@ class FrameResult(NamedTuple):
     timestamp: float
     detection_rows: list[dict[str, Any]]
     yolo_rows: list[dict[str, Any]]
+    #: The tag classifier's logits, one row per ``yolo_rows`` entry, or
+    #: ``None`` when no classifier runs.
+    clf_logits: Any = None
 
 
 class DetectionSink(Protocol):
@@ -108,6 +112,7 @@ class PickleSink:
         dataname: str = "_apriltagDetect14",
         attrs: dict[str, Any] | None = None,
         max_buffered_rows: int = _DEFAULT_MAX_BUFFERED_ROWS,
+        clf: Any = None,
     ) -> None:
         self.parts_dir = parts_dir
         self.raw_dir = raw_dir
@@ -124,6 +129,16 @@ class PickleSink:
 
         self._detections: list[dict[str, Any]] = []
         self._yolo: list[dict[str, Any]] = []
+        #: The tag classifier (path, family, n_ids, n_logits), or None.  With
+        #: one, every _yolo row carries its classifier columns and its logits
+        #: row, kept in step with ``_yolo`` and saved like detect's sidecar.
+        self.clf = clf
+        self._yolo_columns = list(YOLO_COLUMNS)
+        if clf is not None:
+            from yoto.live.classifier import CLF_ROW_COLUMNS
+
+            self._yolo_columns += list(CLF_ROW_COLUMNS)
+        self._logits: list[np.ndarray] = []
         self._frames: list[dict[str, Any]] = []
         self._part_index = 0
         self._last_flush = 0.0
@@ -165,17 +180,59 @@ class PickleSink:
         # rows must not be re-emitted (and re-flushed) into the next part —
         # that would duplicate them in the concatenated output.
         self._detections.clear()
+        # Logits first, then the _yolo part, and both buffers cleared only
+        # once both are on disk: a failure in between leaves the rows
+        # buffered for the next part, and close() merges only the parts
+        # that hold both files, so the two never drift apart.
+        if self.clf is not None:
+            self._write_logits_part(index)
         self._write_atomic(
-            _rows_to_frame(self._yolo, YOLO_COLUMNS),
+            _rows_to_frame(self._yolo, self._yolo_columns),
             os.path.join(self.parts_dir, f"part{index:03d}_yolo{PICKLE_EXT}"),
         )
         self._yolo.clear()
+        self._logits.clear()
         self._write_atomic(
             _rows_to_frame(self._frames, FRAME_COLUMNS),
             os.path.join(self.parts_dir, f"part{index:03d}_frames{PICKLE_EXT}"),
         )
         self._frames.clear()
         logger.debug("Flushed live part %03d", index)
+
+    def _logits_array(self) -> np.ndarray:
+        if not self._logits:
+            return np.zeros((0, int(self.clf.n_logits)), np.float16)
+        return np.concatenate(self._logits, 0)
+
+    def _write_logits_part(self, index: int) -> None:
+        path = os.path.join(self.parts_dir, f"part{index:03d}_clf_logits.npz")
+        tmp = path[: -len(".npz")] + ".tmp.npz"
+        np.savez(
+            tmp,
+            logits=self._logits_array(),
+            frame=np.asarray([r[COL_FRAME] for r in self._yolo], np.int64),
+        )
+        os.replace(tmp, path)
+
+    def _read_logit_parts(self) -> tuple[np.ndarray, np.ndarray]:
+        logits: list[np.ndarray] = []
+        frames: list[np.ndarray] = []
+        for index in range(self._part_index):
+            path = os.path.join(self.parts_dir, f"part{index:03d}_clf_logits.npz")
+            yolo_part = os.path.join(
+                self.parts_dir, f"part{index:03d}_yolo{PICKLE_EXT}"
+            )
+            # A logits part whose _yolo write failed was re-written, with
+            # its rows, into a later part.
+            if os.path.exists(path) and os.path.exists(yolo_part):
+                with np.load(path) as z:
+                    logits.append(z["logits"])
+                    frames.append(z["frame"])
+        if not logits:
+            return np.zeros((0, int(self.clf.n_logits)), np.float16), np.zeros(
+                0, np.int64
+            )
+        return np.concatenate(logits, 0), np.concatenate(frames, 0)
 
     def _read_parts(self, suffix: str, columns: list[str]) -> pd.DataFrame:
         """Concatenate every part file with *suffix*, in write order."""
@@ -227,8 +284,19 @@ class PickleSink:
         self._yolo.extend(
             {**row, COL_FRAME: row[COL_FRAME] - offset} for row in result.yolo_rows
         )
+        if self.clf is not None and result.yolo_rows:
+            logits = result.clf_logits
+            n = len(result.yolo_rows)
+            if logits is None or len(logits) != n:
+                # Never let one frame shift every later row: a missing or
+                # misshapen block becomes NaN rows of the right length.
+                logits = np.full((n, int(self.clf.n_logits)), np.nan, np.float16)
+            self._logits.append(np.asarray(logits, np.float16))
         self._detections = self._bound_buffer(self._detections, "detection")
+        before = len(self._yolo)
         self._yolo = self._bound_buffer(self._yolo, "yolo")
+        if self.clf is not None and len(self._yolo) < before:
+            self._logits = [self._logits_array()[before - len(self._yolo) :]]
         self._frames.append(
             {COL_FRAME: result.frame_number - offset, "timestamp": result.timestamp}
         )
@@ -300,7 +368,7 @@ class PickleSink:
         self._write_atomic(main, self.final_pkl)
 
         sidecar_path = self.final_pkl[: -len(PICKLE_EXT)] + "_yolo" + PICKLE_EXT
-        sidecar = self._read_parts("_yolo", YOLO_COLUMNS)
+        sidecar = self._read_parts("_yolo", self._yolo_columns)
         _stamp_attrs(
             sidecar,
             self.source_desc,
@@ -312,6 +380,8 @@ class PickleSink:
             self.attrs.get("yoto_recording_filename") or self.source_desc
         )
         self._write_atomic(sidecar, sidecar_path)
+        if self.clf is not None:
+            self._write_clf_logits(sidecar)
 
         frames = self._read_parts("_frames", FRAME_COLUMNS)
         _stamp_attrs(
@@ -326,3 +396,27 @@ class PickleSink:
         self._write_atomic(frames, self.frames_pkl)
 
         logger.info("Live tracking written to %s", self.final_pkl)
+
+    def _write_clf_logits(self, sidecar: pd.DataFrame) -> None:
+        """Merge the logit parts into detect's ``_clf_logits.npz``."""
+        from yoto.detection import _save_clf_logits
+
+        logits, frame = self._read_logit_parts()
+        if len(logits) != len(sidecar) or not np.array_equal(
+            frame, sidecar.index.to_numpy(np.int64)
+        ):
+            logger.error(
+                "classifier logits (%d rows) do not align with the _yolo "
+                "sidecar (%d rows); the npz still carries its own frame column",
+                len(logits),
+                len(sidecar),
+            )
+        _save_clf_logits(
+            [logits] if len(logits) else [],
+            [frame] if len(logits) else [],
+            [],
+            self.final_pkl,
+            self.clf.path,
+            family=self.clf.family,
+            n_ids=self.clf.n_ids,
+        )

@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from yoto.constants import COL_CENTER_X, COL_CENTER_Y, COL_FRAME
 from yoto.live.track import TRACK_DEFAULTS
+
+
+@pytest.fixture(autouse=True)
+def _colony_floor_of_one(monkeypatch):
+    """These recordings start a tag with a few decodes; the colony floor
+    has its own tests in test_live_track.py."""
+    import yoto.live.track as tr
+
+    monkeypatch.setattr(tr, "LIVE_COLONY_MIN_DECODES", 1)
 
 
 def _raw(rows):
@@ -67,8 +77,10 @@ def test_a_gap_that_reopens_becomes_one_measured_prediction():
     assert len(measured) == 1
     assert measured[0].source == "predicted"
     assert measured[0].true_x == 90.0
-    # Velocity is 50 px/s, 0.4 s since the frame-2 decode: 70 + 20 = 90.
-    assert measured[0].error_px < 1.0
+    # The motion fill's velocity is 7.5 px/frame after three decodes 10 px
+    # apart (alpha-beta from rest), 2 frames since the frame-2 decode:
+    # 70 + 15 = 85, so 5 px short of the truth.
+    assert abs(measured[0].error_px - 5.0) < 1e-6
 
 
 def test_a_fill_that_lands_on_the_wrong_ant_is_counted_as_error():
@@ -152,12 +164,8 @@ def _replay_args(pickle_path, **track_overrides):
         mm_per_px=None,
         csv=None,
         track_horizon_s=None,
-        track_window=None,
         track_max_speed=None,
         track_fill=None,
-        track_fill_multiplier=None,
-        track_fill_max_chain=None,
-        track_fill_max_drift=None,
     )
     for key, value in track_overrides.items():
         setattr(args, key, value)
@@ -165,14 +173,12 @@ def _replay_args(pickle_path, **track_overrides):
 
 
 def _stationary_gap_session(tmp_path):
-    """A stationary tag that misses frame 1, with a distant undecoded box.
+    """A stationary tag that misses frame 1, with an undecoded box beside it.
 
-    At the default fill_multiplier (2.0, radius 40 px on a 20 px tag) the
-    box 90 px away is out of range and the tag is extrapolated instead
-    (which lands exactly on truth, since it never moved). At a
-    fill_multiplier of 6.0 (radius 120 px) the box is in range and the
-    tag is wrongly filled onto it — 90 px of error. That gap is what
-    lets a test tell which config was actually used.
+    The recording was made with ``track_fill`` off, so replaying it with
+    its own provenance fills nothing; with ``--track-fill True`` the tag is
+    filled onto the box.  That difference is what lets a test tell which
+    config was actually used.
     """
     raw = _raw([(0, 7, 50.0, 60.0), (2, 7, 50.0, 60.0)])
     for col, value in zip(
@@ -180,11 +186,11 @@ def _stationary_gap_session(tmp_path):
         (40.0, 70.0, 60.0, 70.0, 60.0, 50.0, 40.0, 50.0),
     ):
         raw[col] = value
-    raw.attrs["yoto_track_fill_multiplier"] = 6.0
+    raw.attrs["yoto_track_fill"] = False
 
     pickle_path = tmp_path / "session.pkl"
     raw.to_pickle(pickle_path)
-    _yolo([(1, 140.0, 60.0, False)]).to_pickle(tmp_path / "session_yolo.pkl")
+    _yolo([(1, 52.0, 60.0, False)]).to_pickle(tmp_path / "session_yolo.pkl")
     _frames(3).to_pickle(tmp_path / "session_frames.pkl")
     return pickle_path
 
@@ -197,22 +203,16 @@ def test_replay_uses_the_recordings_provenance_when_no_flag_is_given(tmp_path, c
 
     out = capsys.readouterr().out
     assert "from the recording" in out
-    # fill_multiplier=6.0 (from attrs) put the far box in range: the tag
-    # was wrongly filled onto it rather than correctly extrapolated, 90 px
-    # from where it actually was.
-    lines = out.splitlines()
-    yolo_line = next(line for line in lines if line.startswith("yolo"))
-    assert "90.0" in yolo_line
+    # track_fill=False (from attrs): the box beside the tag was not used.
+    assert not any(line.startswith("yolo") for line in out.splitlines())
 
 
 def test_an_explicit_flag_still_wins_over_the_recordings_provenance(tmp_path, capsys):
     from yoto.live.replay import run_replay
 
     pickle_path = _stationary_gap_session(tmp_path)
-    run_replay(_replay_args(pickle_path, track_fill_multiplier=1.5))
+    run_replay(_replay_args(pickle_path, track_fill=True))
 
     out = capsys.readouterr().out
     assert "from --track-* flags" in out
-    # A radius of 1.5 * 20 = 30 px cannot reach the 90 px box, so the tag
-    # falls through to extrapolation instead of being wrongly filled.
-    assert not any(line.startswith("yolo") for line in out.splitlines())
+    assert any(line.startswith("yolo") for line in out.splitlines())
