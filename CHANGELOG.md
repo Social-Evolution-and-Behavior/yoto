@@ -4,6 +4,12 @@
 
 ### Added
 
+- `make install-apriltag` (`scripts/install_apriltag.sh`) builds and
+  installs the LSEB AprilTag fork into the active environment in one step;
+  `make install-all` installs yoto and then AprilTag.
+- `motifapi` is now a dependency (it is on PyPI), so `pip install` brings
+  everything `yoto live` needs for Motif cameras. The browser's webcam probe
+  no longer opens video devices that do not exist, and keeps OpenCV quiet.
 - `yoto live` reaches the Motif on its own computer with no key file: for
   `localhost` it asks Motif for the key (`recnode-apikey`), and the
   browser lists the local cameras.

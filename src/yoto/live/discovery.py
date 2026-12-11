@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 
@@ -114,7 +115,19 @@ def _motif_cameras(host: str, api_key: str, timeout: float) -> list[str]:
 
 
 def _webcam_opens(index: int) -> bool:
-    """True when index *index* yields a frame.  Opens and releases it."""
+    """True when index *index* yields a frame.  Opens and releases it.
+
+    On Linux an index with no ``/dev/videoN`` is skipped without opening:
+    OpenCV prints a page of warnings for every missing device, which on a
+    camera computer with no webcam buried the terminal.  OpenCV's own log
+    is silenced while probing for the same reason.
+    """
+    if sys.platform.startswith("linux") and not os.path.exists(f"/dev/video{index}"):
+        return False
+    log = getattr(cv2, "utils", None) and getattr(cv2.utils, "logging", None)
+    previous = log.getLogLevel() if log else None
+    if log:
+        log.setLogLevel(log.LOG_LEVEL_SILENT)
     cap = cv2.VideoCapture(index)
     try:
         if not cap.isOpened():
@@ -123,6 +136,8 @@ def _webcam_opens(index: int) -> bool:
         return bool(ok)
     finally:
         cap.release()
+        if log and previous is not None:
+            log.setLogLevel(previous)
 
 
 def _discover_motif(api_key_file: str | None, timeout: float) -> list[DiscoveredSource]:

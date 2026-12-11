@@ -1,8 +1,17 @@
-.PHONY: install test test-fast lint typecheck dead-code format quality \
+.PHONY: install install-apriltag install-all test test-fast lint typecheck dead-code format quality \
        docs-build docs-serve clean
 
 install:
 	pip install -e ".[dev,docs,lint]"
+
+# The AprilTag decoder is not on PyPI: build the LSEB fork into the active env.
+install-apriltag:
+	bash scripts/install_apriltag.sh
+
+# Everything a user needs: yoto and its Python dependencies, then AprilTag.
+install-all:
+	pip install -e .
+	bash scripts/install_apriltag.sh
 
 test:
 	pytest

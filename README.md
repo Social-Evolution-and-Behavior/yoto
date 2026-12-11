@@ -57,30 +57,30 @@ pip install .
 
 ### AprilTag library
 
-Two things are not pip-installable: **ffmpeg** (see [Requirements](#requirements)) and the AprilTag decoder itself. Build the [LSEB fork](https://github.com/Social-Evolution-and-Behavior/apriltag) from source, with the YOTO environment activated:
+Two things are not pip-installable: **ffmpeg** (see [Requirements](#requirements)) and the AprilTag decoder itself. The [LSEB fork](https://github.com/Social-Evolution-and-Behavior/apriltag) is built from source by one command, with the YOTO environment activated:
 
 ```bash
 conda activate yoto
-sudo apt install build-essential cmake
+make install-apriltag        # or: bash scripts/install_apriltag.sh
+```
 
+It needs `git`, `cmake` and a C compiler (`sudo apt install build-essential cmake git`, or `conda install -c conda-forge cmake c-compiler git`) and says so if one is missing. It clones the fork into a temporary folder, builds it against the environment's Python, installs it into the environment, checks `from apriltag import apriltag`, and cleans up. It does nothing when apriltag already imports (`FORCE=1` rebuilds). `make install-all` runs `pip install -e .` and then this step.
+
+<details><summary>The same steps by hand</summary>
+
+```bash
 git clone https://github.com/Social-Evolution-and-Behavior/apriltag.git
 cd apriltag
-
-cmake -B build \
-  -DCMAKE_BUILD_TYPE=Release \
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$CONDA_PREFIX" \
   -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python"
-
 cmake --build build -j"$(nproc)"
-
 cmake --install build
 ```
 
-```bash
-python -c "from apriltag import apriltag; print('apriltag ok')"
-```
-
 The two `-D` flags matter: `Python3_EXECUTABLE` pins the build to the environment's interpreter instead of the system `python3`, and `CMAKE_INSTALL_PREFIX` installs into the environment rather than `/usr/local`, where the Python module would land outside its `sys.path`.
+
+</details>
 
 ## Quick Example
 

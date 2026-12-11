@@ -165,3 +165,23 @@ def test_local_motif_is_discovered_without_a_key_file(tmp_path, monkeypatch):
     key_file = tmp_path / "config.txt"
     key_file.write_text("127.0.0.1 aaa\n")
     assert discovery.motif_hosts(str(key_file)) == ["127.0.0.1"]
+
+
+def test_webcam_probe_skips_missing_video_devices(monkeypatch):
+    opened = []
+    monkeypatch.setattr(discovery.sys, "platform", "linux")
+    monkeypatch.setattr(discovery.os.path, "exists", lambda p: p == "/dev/video1")
+
+    class Cap:
+        def __init__(self, i):
+            opened.append(i)
+
+        def isOpened(self):
+            return False
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(discovery.cv2, "VideoCapture", Cap)
+    assert [discovery._webcam_opens(i) for i in range(3)] == [False] * 3
+    assert opened == [1], "a missing /dev/videoN must not be opened"
