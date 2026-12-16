@@ -137,6 +137,9 @@ function renderTags(tags) {
 async function refreshStatus() {
   try {
     const st = await jsonFetch("/api/status");
+    // Started by yoto live-hub: the camera is fixed, so no source picker.
+    el("camera-panel").hidden = !!st.hub_child;
+    if (st.camera) document.title = `yoto live — camera ${st.camera}`;
     el("session-state").textContent = st.running
       ? "running"
       : st.last_error
@@ -846,8 +849,13 @@ const ALERT_FIELDS = {
   "alert-rearm-box-conf": ["rearm_box_conf", "number"],
 };
 let alertImageSize = null;
-// null when not drawing, else {shape, points} in full-resolution pixels.
+// null when not drawing, else {target, shape, points} in full-resolution
+// pixels; target is "alert" (adds an alert zone) or "area" (the tracking
+// area).
 let alertDrawing = null;
+// The alert zones the server has, so a new one is added to them.
+let alertZones = [];
+const DRAW_LABEL = { alert: "Add zone", area: "Draw area" };
 
 function alertJson(url, method, body) {
   return jsonFetch(url, {
@@ -867,6 +875,10 @@ function applyAlert(body) {
     // an edit in progress.
     if (el(id) !== focused) el(id).value = s[key] === null ? "" : String(s[key]);
   }
+  alertZones = body.zones || [];
+  renderZoneList();
+  const area = body.track_zone;
+  el("area-state").textContent = area ? area.shape : "whole frame";
   const badge = el("alert-state");
   badge.textContent = body.state + (body.replay ? " (replay)" : "");
   badge.className = body.state === "fired" ? "badge fired" : "badge";
@@ -897,6 +909,35 @@ function applyAlert(body) {
     }
     list.appendChild(li);
   }
+}
+
+// One row per alert zone, with a × that deletes only that zone.  The
+// mouse on a row draws that zone thicker on the view.
+function renderZoneList() {
+  const list = el("alert-zones");
+  list.innerHTML = "";
+  alertZones.forEach((z, i) => {
+    const li = document.createElement("li");
+    li.dataset.index = String(i);
+    li.appendChild(document.createTextNode(`Zone ${i + 1} — ${z.shape} `));
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "zone-del";
+    del.dataset.index = String(i);
+    del.title = `Delete zone ${i + 1}`;
+    del.textContent = "×";
+    del.addEventListener("click", () =>
+      alertAct(alertJson(`/api/alert/zones/${i}`, "DELETE"))
+    );
+    li.addEventListener("mouseenter", () => highlightZone(i));
+    li.addEventListener("mouseleave", () => highlightZone(null));
+    li.appendChild(del);
+    list.appendChild(li);
+  });
+}
+
+function highlightZone(index) {
+  return alertJson("/api/view", "PUT", { highlight_zone: index }).catch(() => {});
 }
 
 async function refreshAlert() {
@@ -949,28 +990,40 @@ function setDrawing(state) {
   alertDrawing = state;
   el("video").classList.remove("drawing");
   if (state) el("video").classList.add("drawing");
-  el("alert-draw-btn").textContent = state ? "Cancel drawing" : "Draw zone";
-  el("alert-drawing").textContent = drawingHint(state);
+  for (const t of ["alert", "area"]) {
+    const mine = state && state.target === t;
+    el(`${t}-draw-btn`).textContent = mine ? "Cancel drawing" : DRAW_LABEL[t];
+    el(`${t}-drawing`).textContent = mine ? drawingHint(state) : "";
+  }
   renderOverlay();
 }
 
-el("alert-draw-btn").addEventListener("click", () => {
-  if (alertDrawing) {
-    setDrawing(null);
-    return;
-  }
-  if (!alertImageSize) {
-    showError("Start a session first to draw the zone");
-    return;
-  }
-  showError("");
-  setDrawing({ shape: el("alert-shape").value, points: [], hover: null });
-});
+for (const target of ["alert", "area"]) {
+  el(`${target}-draw-btn`).addEventListener("click", () => {
+    if (alertDrawing) {
+      const same = alertDrawing.target === target;
+      setDrawing(null);
+      if (same) return;
+    }
+    if (!alertImageSize) {
+      showError("Start a session first to draw a zone");
+      return;
+    }
+    showError("");
+    setDrawing({ target, shape: el(`${target}-shape`).value, points: [], hover: null });
+  });
+}
 
 function finishZone() {
   const zone = { shape: alertDrawing.shape, points: alertDrawing.points };
+  const target = alertDrawing.target;
   setDrawing(null);
-  return alertAct(alertJson("/api/alert/zone", "PUT", { zone }));
+  if (target === "area") {
+    return alertAct(alertJson("/api/area/zone", "PUT", { zone }));
+  }
+  return alertAct(
+    alertJson("/api/alert/zones", "PUT", { zones: alertZones.concat([zone]) })
+  );
 }
 
 // The picture inside the <img> box. Normally they coincide, but in
@@ -1056,7 +1109,7 @@ el("video").addEventListener("click", (e) => {
     finishZone();
     return;
   }
-  el("alert-drawing").textContent = drawingHint(alertDrawing);
+  el(`${alertDrawing.target}-drawing`).textContent = drawingHint(alertDrawing);
   renderOverlay();
 });
 
@@ -1072,23 +1125,31 @@ el("video").addEventListener("mouseleave", () => {
   renderOverlay();
 });
 
-el("alert-close-btn").addEventListener("click", () => {
-  if (!alertDrawing || alertDrawing.shape === "rect") {
-    showError("Choose an ellipse or a polygon and press Draw zone first.");
-    return;
-  }
-  const need = SHAPE_MIN[alertDrawing.shape];
-  if (alertDrawing.points.length < need) {
-    const article = alertDrawing.shape === "ellipse" ? "An" : "A";
-    showError(`${article} ${alertDrawing.shape} needs at least ${need} points.`);
-    return;
-  }
-  finishZone();
-});
+for (const target of ["alert", "area"]) {
+  el(`${target}-close-btn`).addEventListener("click", () => {
+    if (!alertDrawing || alertDrawing.shape === "rect") {
+      showError(
+        `Choose an ellipse or a polygon and press ${DRAW_LABEL[target]} first.`
+      );
+      return;
+    }
+    const need = SHAPE_MIN[alertDrawing.shape];
+    if (alertDrawing.points.length < need) {
+      const article = alertDrawing.shape === "ellipse" ? "An" : "A";
+      showError(`${article} ${alertDrawing.shape} needs at least ${need} points.`);
+      return;
+    }
+    finishZone();
+  });
+}
 
 el("alert-clear-btn").addEventListener("click", () => {
   setDrawing(null);
-  return alertAct(alertJson("/api/alert/zone", "PUT", { zone: null }));
+  return alertAct(alertJson("/api/alert/zones", "PUT", { zones: [] }));
+});
+el("area-clear-btn").addEventListener("click", () => {
+  setDrawing(null);
+  return alertAct(alertJson("/api/area/zone", "PUT", { zone: null }));
 });
 el("alert-rearm-btn").addEventListener("click", () =>
   alertAct(alertJson("/api/alert/rearm", "POST"))
@@ -1102,6 +1163,17 @@ for (const [id, verb] of [["alert-save-btn", "save"], ["alert-load-btn", "load"]
     );
     if (!path) return;
     return alertAct(alertJson(`/api/alert/${verb}`, "POST", { path }));
+  });
+}
+for (const [id, verb] of [["area-save-btn", "save"], ["area-load-btn", "load"]]) {
+  el(id).addEventListener("click", async () => {
+    const path = await pickFile(
+      "area-file",
+      verb === "save" ? "save" : "open",
+      verb === "save" ? "Save the tracking area" : "Load a tracking area"
+    );
+    if (!path) return;
+    return alertAct(alertJson(`/api/area/${verb}`, "POST", { path }));
   });
 }
 

@@ -1253,3 +1253,26 @@ def test_removed_track_flags_are_accepted_and_ignored(capsys):
     assert "--track-fill-multiplier is no longer used" in out
     assert "--track-window is no longer used" in out
     assert "track_window" not in params.values()
+
+
+# -- yoto live-hub ----------------------------------------------------------
+
+
+def test_live_hub_splits_its_own_options_from_the_cameras():
+    hub_args, child = cli._parse_live_hub(
+        ["--port", "8091", "--yoloweights", "/w/best.pt", "--api-key-file", "/k"]
+    )
+    assert hub_args.port == 8091 and hub_args.host == "127.0.0.1"
+    assert hub_args.api_key_file == "/k"
+    # every camera gets the model and the key file, never the hub's port
+    assert child == ["--yoloweights", "/w/best.pt", "--api-key-file", "/k"]
+
+
+def test_live_hub_rejects_an_option_yoto_live_does_not_know(capsys):
+    with pytest.raises(SystemExit):
+        cli._parse_live_hub(["--no-such-flag", "1"])
+
+
+def test_live_hub_refuses_options_it_sets_itself(capsys):
+    with pytest.raises(SystemExit):
+        cli._parse_live_hub(["--serve", "True"])

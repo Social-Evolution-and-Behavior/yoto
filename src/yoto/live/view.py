@@ -32,7 +32,9 @@ from yoto.constants import (
     COL_CENTER_Y,
     CORNER_COLS,
     LIVE_ALERT_ZONE_COLOR,
+    LIVE_ALERT_ZONE_HIGHLIGHT_THICKNESS,
     LIVE_ALERT_ZONE_THICKNESS,
+    LIVE_TRACK_AREA_COLOR,
 )
 from yoto.live.sinks import FrameResult
 from yoto.live.sources import LiveFrame
@@ -98,8 +100,8 @@ class ViewSink:
         self.encode_errors = 0
         #: Which overlay layers the stream draws.  Display only — turning
         #: one off changes nothing about what is detected or written.
-        self.show_yolo = True
-        self.show_quads = True
+        self.show_yolo = False
+        self.show_quads = False
         self.show_ids = True
 
         #: Tag-ID to display-name mapping, for showing the tracker to
@@ -115,6 +117,8 @@ class ViewSink:
         #: The zone alert controller (process lifetime, like the view).
         #: Only its ``zone`` is read, to outline the zone on the stream.
         self.alert: Any | None = None
+        #: Index of the alert zone drawn thicker (the page's zone list).
+        self.highlight_zone: int | None = None
 
         self._lock = threading.Lock()
         self._latest: np.ndarray[Any, Any] | None = None
@@ -343,45 +347,27 @@ class ViewSink:
         return bytes(buf)
 
     def _draw_zone(self, image: np.ndarray[Any, Any], scale: int) -> None:
-        """Outline the alert zone, whatever the overlay toggles say.
+        """Outline the tracking area and the alert zones, whatever the
+        overlay toggles say.
 
-        Drawn on the already-resized image, so the line stays visible at
-        1/4 or 1/8 like the rest of the overlay.
+        Drawn on the already-resized image, so the lines stay visible at
+        1/4 or 1/8 like the rest of the overlay.  The zone under the mouse
+        in the page's zone list (``highlight_zone``) is drawn thicker.
         """
         try:
-            zone = getattr(self.alert, "zone", None)
-            if zone is None:
-                return
-            pts = np.array(zone.points, dtype=np.float64) / scale
-            if zone.shape == "polygon":
-                cv2.polylines(
-                    image,
-                    [np.round(pts).astype(np.int32)],
-                    True,
-                    LIVE_ALERT_ZONE_COLOR,
-                    LIVE_ALERT_ZONE_THICKNESS,
+            area = getattr(self.alert, "track_zone", None)
+            if area is not None:
+                _outline(
+                    image, area, scale, LIVE_TRACK_AREA_COLOR, LIVE_ALERT_ZONE_THICKNESS
                 )
-                return
-            (x1, y1), (x2, y2) = pts[0], pts[1]
-            lo = (int(round(min(x1, x2))), int(round(min(y1, y2))))
-            hi = (int(round(max(x1, x2))), int(round(max(y1, y2))))
-            if zone.shape == "rect":
-                cv2.rectangle(
-                    image, lo, hi, LIVE_ALERT_ZONE_COLOR, LIVE_ALERT_ZONE_THICKNESS
+            zones = getattr(self.alert, "zones", None)
+            for i, zone in enumerate(zones.parts if zones is not None else ()):
+                width = (
+                    LIVE_ALERT_ZONE_HIGHLIGHT_THICKNESS
+                    if i == self.highlight_zone
+                    else LIVE_ALERT_ZONE_THICKNESS
                 )
-            else:
-                center = ((lo[0] + hi[0]) // 2, (lo[1] + hi[1]) // 2)
-                axes = ((hi[0] - lo[0]) // 2, (hi[1] - lo[1]) // 2)
-                cv2.ellipse(
-                    image,
-                    center,
-                    axes,
-                    0,
-                    0,
-                    360,
-                    LIVE_ALERT_ZONE_COLOR,
-                    LIVE_ALERT_ZONE_THICKNESS,
-                )
+                _outline(image, zone, scale, LIVE_ALERT_ZONE_COLOR, width)
         except Exception:
             # Display only: a bad zone must never cost the frame.
             logger.debug("Could not draw the alert zone", exc_info=True)
@@ -507,3 +493,25 @@ class ViewSink:
                     self._latest_detection_rows = None
                     self._latest_yolo_rows = None
                     self._latest_estimates = None
+
+
+def _outline(
+    image: np.ndarray[Any, Any],
+    zone: Any,
+    scale: int,
+    color: tuple[int, int, int],
+    width: int,
+) -> None:
+    pts = np.array(zone.points, dtype=np.float64) / scale
+    if zone.shape == "polygon":
+        cv2.polylines(image, [np.round(pts).astype(np.int32)], True, color, width)
+        return
+    (x1, y1), (x2, y2) = pts[0], pts[1]
+    lo = (int(round(min(x1, x2))), int(round(min(y1, y2))))
+    hi = (int(round(max(x1, x2))), int(round(max(y1, y2))))
+    if zone.shape == "rect":
+        cv2.rectangle(image, lo, hi, color, width)
+        return
+    center = ((lo[0] + hi[0]) // 2, (lo[1] + hi[1]) // 2)
+    axes = ((hi[0] - lo[0]) // 2, (hi[1] - lo[1]) // 2)
+    cv2.ellipse(image, center, axes, 0, 0, 360, color, width)

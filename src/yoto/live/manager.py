@@ -181,7 +181,7 @@ def run_session(
         resolve_output_dirs,
         start_recording,
     )
-    from yoto.live.sinks import PickleSink
+    from yoto.live.sinks import AreaFilter, PickleSink
     from yoto.live.sources import MOTIF_SCHEME
     from yoto.live.track import TrackEstimator
 
@@ -227,7 +227,12 @@ def run_session(
     )
     if on_estimator is not None:
         on_estimator(estimator)
-    sinks: list[Any] = [estimator]
+    # The estimator sees only what lies inside the tracking area (and so
+    # does the alert, which reads the estimator's positions); the pickle
+    # sink gets every row, so clean still has the full frame.
+    sinks: list[Any] = [
+        AreaFilter(estimator, lambda: None if alert is None else alert.track_zone)
+    ]
     alert_sink: Any | None = None
     locked_by_this_session = False
 

@@ -15,7 +15,13 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -29,6 +35,15 @@ from yoto.live.view import ViewSink
 logger = logging.getLogger(__name__)
 
 _STATIC = Path(__file__).parent / "static"
+
+
+def logo_path() -> Path:
+    """The YOTO logo: the wheel's copy, else docs/assets in a source checkout."""
+    packaged = _STATIC / "yoto-logo.png"
+    if packaged.is_file():
+        return packaged
+    return Path(__file__).resolve().parents[3] / "docs" / "assets" / "YOTO-LOGO.png"
+
 
 #: Addresses that keep the view on this machine.
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -68,6 +83,8 @@ class _ViewBody(BaseModel):
     show_yolo: bool | None = None
     show_quads: bool | None = None
     show_ids: bool | None = None
+    #: The alert zone drawn thicker (page zone list); ``null`` for none.
+    highlight_zone: int | None = None
 
 
 class _TagBody(BaseModel):
@@ -82,6 +99,11 @@ class _AlertZoneBody(BaseModel):
     #: ``{"shape": "rect"|"ellipse"|"polygon", "points": [[x, y], ...]}``
     #: in full-resolution image pixels, or ``None`` to clear the zone.
     zone: dict[str, Any] | None = None
+
+
+class _AlertZonesBody(BaseModel):
+    #: Every alert zone, each like ``_AlertZoneBody.zone``; ``[]`` clears.
+    zones: list[dict[str, Any]] | None = None
 
 
 class _FileDialogBody(BaseModel):
@@ -194,8 +216,15 @@ def build_app(
     api_key_file: str | None = None,
     probe_webcams: bool = True,
     alert: Any | None = None,
+    hub_child: bool = False,
+    camera: str | None = None,
 ) -> FastAPI:
     app = FastAPI()
+
+    @app.get("/logo.png")
+    def logo() -> FileResponse:
+        return FileResponse(logo_path(), media_type="image/png")
+
     app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
 
     @app.middleware("http")
@@ -230,7 +259,9 @@ def build_app(
 
     @app.get("/api/status")
     def status() -> JSONResponse:
-        return JSONResponse(manager.status()._asdict())
+        return JSONResponse(
+            {**manager.status()._asdict(), "hub_child": hub_child, "camera": camera}
+        )
 
     @app.get("/api/sources")
     def sources() -> JSONResponse:
@@ -365,6 +396,8 @@ def build_app(
             view.show_quads = body.show_quads
         if body.show_ids is not None:
             view.show_ids = body.show_ids
+        if "highlight_zone" in body.model_fields_set:
+            view.highlight_zone = body.highlight_zone
         return JSONResponse(_view_state())
 
     # -- zone alert ---------------------------------------------------------
@@ -391,6 +424,26 @@ def build_app(
     @app.put("/api/alert/zone")
     def put_alert_zone(body: _AlertZoneBody) -> JSONResponse:
         return _alert_call(lambda a: a.set_zone(body.zone))
+
+    @app.put("/api/alert/zones")
+    def put_alert_zones(body: _AlertZonesBody) -> JSONResponse:
+        return _alert_call(lambda a: a.set_zones(body.zones))
+
+    @app.delete("/api/alert/zones/{index}")
+    def delete_alert_zone(index: int) -> JSONResponse:
+        return _alert_call(lambda a: a.remove_zone(index))
+
+    @app.put("/api/area/zone")
+    def put_area_zone(body: _AlertZoneBody) -> JSONResponse:
+        return _alert_call(lambda a: a.set_track_zone(body.zone))
+
+    @app.post("/api/area/save")
+    def area_save(body: _AlertFileBody) -> JSONResponse:
+        return _alert_call(lambda a: a.save_track_zone(body.path))
+
+    @app.post("/api/area/load")
+    def area_load(body: _AlertFileBody) -> JSONResponse:
+        return _alert_call(lambda a: a.load_track_zone(body.path))
 
     @app.post("/api/alert/rearm")
     def alert_rearm() -> JSONResponse:

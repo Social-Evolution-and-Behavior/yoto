@@ -788,12 +788,13 @@ def test_view_route_round_trips_the_overlay_toggles():
     # back on the next read — the page reflects them from the response.
     client, _, view = _client()
     body = client.get("/api/view").json()
-    assert body["show_yolo"] is True and body["show_quads"] is True
-    r = client.put("/api/view", json={"show_yolo": False, "show_ids": False})
+    assert body["show_yolo"] is False and body["show_quads"] is False
+    assert body["show_ids"] is True
+    r = client.put("/api/view", json={"show_yolo": True, "show_ids": False})
     assert r.status_code == 200
-    assert view.show_yolo is False and view.show_ids is False
-    assert view.show_quads is True, "an untouched layer must not change"
-    assert r.json()["show_yolo"] is False
+    assert view.show_yolo is True and view.show_ids is False
+    assert view.show_quads is False, "an untouched layer must not change"
+    assert r.json()["show_yolo"] is True
     assert client.get("/api/view").json()["show_ids"] is False
 
 
@@ -1404,3 +1405,84 @@ def test_remove_admitted_tag():
     assert (
         idle.post("/api/track/admitted/remove", json={"tag_id": 126}).status_code == 409
     )
+
+
+# -- tracking area, several alert zones, hub mode ---------------------------
+
+
+def _real_alert_client(**kw):
+    from yoto.live import server
+    from yoto.live.alert import AlertController
+
+    alert = AlertController("/nonexistent")
+    view = ViewSink()
+    app = server.build_app(_FakeManager(), view, probe_webcams=False, alert=alert, **kw)
+    return TestClient(app), alert, view
+
+
+AREA = {"shape": "rect", "points": [[0, 0], [100, 100]]}
+ZA = {"shape": "rect", "points": [[10, 10], [20, 20]]}
+ZB = {"shape": "rect", "points": [[50, 50], [60, 60]]}
+
+
+def test_area_and_zones_routes(tmp_path):
+    client, alert, _ = _real_alert_client()
+    assert (
+        client.put("/api/area/zone", json={"zone": AREA}).json()["track_zone"] == AREA
+    )
+    body = client.put("/api/alert/zones", json={"zones": [ZA, ZB]}).json()
+    assert body["zones"] == [ZA, ZB]
+    out = {"shape": "rect", "points": [[90, 90], [200, 200]]}
+    r = client.put("/api/alert/zones", json={"zones": [ZA, out]})
+    assert r.status_code == 400 and "inside the tracking area" in r.json()["detail"]
+    p = str(tmp_path / "area.json")
+    assert client.post("/api/area/save", json={"path": p}).status_code == 200
+    client.put("/api/alert/zones", json={"zones": []})
+    client.put("/api/area/zone", json={"zone": None})
+    assert client.post("/api/area/load", json={"path": p}).json()["track_zone"] == AREA
+
+
+def test_delete_one_alert_zone_route():
+    client, alert, _ = _real_alert_client()
+    client.put("/api/alert/zones", json={"zones": [ZA, ZB]})
+    assert client.delete("/api/alert/zones/0").json()["zones"] == [ZB]
+    r = client.delete("/api/alert/zones/3")
+    assert r.status_code == 400 and "no alert zone 3" in r.json()["detail"]
+
+
+def test_old_single_zone_route_still_works():
+    client, _, _ = _real_alert_client()
+    assert client.put("/api/alert/zone", json={"zone": ZA}).json()["zones"] == [ZA]
+
+
+def test_view_highlight_zone_set_and_cleared():
+    client, _, view = _real_alert_client()
+    client.put("/api/view", json={"highlight_zone": 1})
+    assert view.highlight_zone == 1
+    client.put("/api/view", json={"scale": 2})
+    assert view.highlight_zone == 1  # not named: unchanged
+    client.put("/api/view", json={"highlight_zone": None})
+    assert view.highlight_zone is None
+
+
+def test_status_says_when_started_by_the_hub():
+    client, _, _ = _real_alert_client(hub_child=True, camera="CAM7")
+    st = client.get("/api/status").json()
+    assert st["hub_child"] is True and st["camera"] == "CAM7"
+    alone, _, _ = _real_alert_client()
+    assert alone.get("/api/status").json()["hub_child"] is False
+
+
+def test_logo_is_served():
+    client, _, _ = _real_alert_client()
+    r = client.get("/logo.png")
+    assert r.status_code == 200 and r.content[:4] == b"\x89PNG"
+
+
+def test_logo_falls_back_to_docs_assets_in_a_source_checkout():
+    from yoto.live import server
+
+    # No copy in the package: the one logo lives in docs/assets.
+    assert not (server._STATIC / "yoto-logo.png").exists()
+    assert server.logo_path().name == "YOTO-LOGO.png"
+    assert server.logo_path().is_file()

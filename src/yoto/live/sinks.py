@@ -72,6 +72,62 @@ class FrameResult(NamedTuple):
     clf_logits: Any = None
 
 
+def row_center(row: dict[str, Any]) -> tuple[float, float] | None:
+    """A detection or YOLO row's centre, or ``None`` if it has none."""
+    if COL_CENTER_X in row and COL_CENTER_Y in row:
+        return float(row[COL_CENTER_X]), float(row[COL_CENTER_Y])
+    if all(c in row for c in (COL_BOX_X1, COL_BOX_Y1, COL_BOX_X2, COL_BOX_Y2)):
+        return (
+            0.5 * (float(row[COL_BOX_X1]) + float(row[COL_BOX_X2])),
+            0.5 * (float(row[COL_BOX_Y1]) + float(row[COL_BOX_Y2])),
+        )
+    return None
+
+
+class AreaFilter:
+    """Wraps a sink so it sees only the rows inside the tracking area.
+
+    Live tracking and the alert use it; the pickle sink does not, so the
+    saved data keeps every detection for ``yoto clean``.  ``area`` is read
+    on every frame, so a redrawn area applies from the next frame.
+    """
+
+    def __init__(self, inner: Any, area: Any) -> None:
+        self._inner = inner
+        self._area = area
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def handle(self, result: FrameResult) -> None:
+        area = self._area()
+        if area is not None:
+            result = _inside_area(result, area)
+        self._inner.handle(result)
+
+
+def _inside_area(result: FrameResult, area: Any) -> FrameResult:
+    def keep(row: dict[str, Any]) -> bool:
+        c = row_center(row)
+        return c is not None and area.contains(*c)
+
+    yolo_keep = [keep(r) for r in result.yolo_rows]
+    logits = result.clf_logits
+    if logits is not None:
+        # Rows and logits pair by index; if they do not line up, no
+        # logits beat wrong ones.
+        logits = (
+            logits[np.asarray(yolo_keep, dtype=bool)]
+            if len(logits) == len(yolo_keep)
+            else None
+        )
+    return result._replace(
+        detection_rows=[r for r in result.detection_rows if keep(r)],
+        yolo_rows=[r for r, k in zip(result.yolo_rows, yolo_keep) if k],
+        clf_logits=logits,
+    )
+
+
 class DetectionSink(Protocol):
     """A consumer of per-frame results.
 

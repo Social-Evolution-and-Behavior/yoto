@@ -285,3 +285,91 @@ def test_slack_text_classifier(tmp_path):
     assert sender.sent[0][1].endswith("(read by classifier)")
     c.end_session()
     assert ",classified," in csv.read_text().splitlines()[1]
+
+
+# -- tracking area and several alert zones ---------------------------------
+
+AREA = {"shape": "rect", "points": [[0, 0], [400, 400]]}
+Z2 = {"shape": "rect", "points": [[200, 200], [300, 300]]}
+
+
+def test_zones_any_part_counts(tmp_path):
+    c, sender = make(tmp_path)
+    c.set_zones([ZONE, Z2])
+    sink = c.begin_session(replay=False, csv_path=None, recording="r", estimator=None)
+    est = FakeEstimator({"7": Position(250, 250, "decoded", 0.0, True, 0.9)})
+    sink.estimator = est
+    for i, t in enumerate([0.0, 0.5, 1.0, 1.5, 2.0, 2.5]):
+        r = result(i, t)
+        sink.handle_frame(frame(), r)
+        sink.handle(r)
+    assert len(sender.sent) == 1
+    assert [z["points"] for z in c.describe()["zones"]] == [
+        ZONE["points"],
+        Z2["points"],
+    ]
+
+
+def test_area_refuses_zone_outside(tmp_path):
+    c, _ = make(tmp_path)
+    c.set_zones([Z2])
+    with pytest.raises(ValueError, match="clear or redraw"):
+        c.set_track_zone({"shape": "rect", "points": [[0, 0], [150, 150]]})
+    c.set_track_zone(AREA)
+    with pytest.raises(ValueError, match="inside the tracking area"):
+        c.set_zones([Z2, {"shape": "rect", "points": [[350, 350], [500, 500]]}])
+    assert c.describe()["track_zone"] == AREA
+    c.set_track_zone(None)
+    assert len(c.describe()["zones"]) == 1
+
+
+def test_remove_one_zone(tmp_path):
+    c, _ = make(tmp_path)
+    c.set_zones([ZONE, Z2])
+    c.remove_zone(0)
+    assert c.describe()["zones"] == [Z2]
+    with pytest.raises(ValueError, match="no alert zone 5"):
+        c.remove_zone(5)
+    c.remove_zone(0)
+    assert c.describe()["zones"] == [] and c.zones is None
+
+
+def test_zones_file_and_legacy_zone_file(tmp_path):
+    c, _ = make(tmp_path)
+    c.set_zones([ZONE, Z2])
+    p = tmp_path / "z.json"
+    c.save(str(p))
+    assert len(json.loads(p.read_text())["zones"]) == 2
+    c2, _ = make(tmp_path)
+    c2.load(str(p))
+    assert c2.describe()["zones"] == [ZONE, Z2]
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"version": 1, "zone": Z2, "settings": {}}))
+    c2.load(str(old))
+    assert c2.describe()["zones"] == [Z2]
+
+
+def test_track_area_file_round_trip_and_lehnsherr_format(tmp_path):
+    c, _ = make(tmp_path)
+    c.note_image_size([640, 480])
+    c.set_track_zone(AREA)
+    p = tmp_path / "roi.json"
+    c.save_track_zone(str(p))
+    data = json.loads(p.read_text())
+    assert data["kind"] == "tracking area" and data["zone"] == AREA
+    c2, _ = make(tmp_path)
+    c2.set_zones(None)
+    c2.load_track_zone(str(p))
+    assert c2.describe()["track_zone"] == AREA
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"version": 1, "zone": AREA}))
+    with pytest.raises(ValueError, match="not a tracking area"):
+        c2.load_track_zone(str(bad))
+
+
+def test_image_size_change_clears_area_too(tmp_path):
+    c, _ = make(tmp_path)
+    c.note_image_size([640, 480])
+    c.set_track_zone(AREA)
+    c.note_image_size([800, 600])
+    assert c.track_zone is None and c.zones is None

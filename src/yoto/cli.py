@@ -1008,6 +1008,11 @@ def _add_live_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="N",
         help="JPEG quality for the streamed view, 1-100 (default: 85)",
     )
+    # Set by yoto live-hub on the processes it starts: the camera is fixed,
+    # so the page hides its source picker.  Not for typing by hand.
+    p.add_argument(
+        "--hub-child", action="store_true", default=False, help=argparse.SUPPRESS
+    )
     p.add_argument(
         "--probe-webcams",
         type=_str_to_bool,
@@ -1829,6 +1834,12 @@ def _run_live(args: argparse.Namespace) -> None:
         api_key_file=args.api_key_file,
         probe_webcams=args.probe_webcams,
         alert=alert,
+        hub_child=args.hub_child,
+        camera=(
+            args.source.rstrip("/").rsplit("/", 1)[-1]
+            if args.hub_child and args.source
+            else None
+        ),
     )
     # An explicit --port is honoured exactly; without one, walk up from
     # the default so a docs server (or a previous run) on the way does
@@ -6122,6 +6133,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     _add_detect_parser(subparsers)
     _add_live_parser(subparsers)
+    # Listed for --help only: main() hands "live-hub" to _run_live_hub
+    # before this parser runs, because its options are forwarded as is.
+    subparsers.add_parser(
+        "live-hub",
+        help="One page for every Motif camera, one 'yoto live' per camera "
+        "(see 'yoto live-hub --help')",
+        add_help=False,
+    )
     _add_replay_parser(subparsers)
     _add_clean_parser(subparsers)
     _add_render_parser(subparsers)
@@ -6129,8 +6148,103 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+#: Options ``yoto live-hub`` sets on each camera itself.
+_HUB_OWNED = ("--serve", "--hub-child", "--open", "--host", "--port")
+
+
+def _parse_live_hub(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    """Split ``yoto live-hub`` options from those forwarded to each camera.
+
+    The hub knows only its own few options; every other one is meant for
+    the ``yoto live`` process of each camera (model, alert, key files),
+    and is checked against ``yoto live``'s parser here so a typo fails
+    now, not once per camera.
+    """
+    from yoto.live.hub import HUB_DEFAULT_PORT
+
+    p = argparse.ArgumentParser(
+        prog="yoto live-hub",
+        description="One page for every Motif camera: each connected camera "
+        "runs its own 'yoto live' (own model, own port). Any other option is "
+        "passed to every camera's 'yoto live', e.g. --yoloweights.",
+    )
+    p.add_argument("--host", default="127.0.0.1", help="Hub bind address")
+    p.add_argument("--port", type=int, default=HUB_DEFAULT_PORT, help="Hub page port")
+    p.add_argument(
+        "--api-key-file",
+        default=None,
+        help="Motif host/key file (also passed to every camera)",
+    )
+    p.add_argument(
+        "--log-dir",
+        default=None,
+        help="Where each camera's log goes (default: ~/.cache/yoto/live-hub)",
+    )
+    p.add_argument(
+        "--disk-path",
+        default=None,
+        help="Folder whose free space the monitor shows (default: home)",
+    )
+    args, child = p.parse_known_args(argv)
+    for opt in child:
+        if opt.split("=", 1)[0] in _HUB_OWNED:
+            p.error(f"{opt} is set by the hub for each camera")
+    if args.api_key_file:
+        child = [*child, "--api-key-file", args.api_key_file]
+    # Validates the forwarded options with yoto live's own parser.
+    build_parser().parse_args(["live", *child])
+    return args, child
+
+
+def _run_live_hub(argv: list[str]) -> None:
+    from pathlib import Path
+
+    import uvicorn
+
+    from yoto.live.discovery import discover_sources
+    from yoto.live.hub import Hub, default_log_dir
+    from yoto.live.hub_server import build_hub_app
+
+    args, child = _parse_live_hub(argv)
+    hub = Hub(
+        child,
+        log_dir=Path(args.log_dir) if args.log_dir else default_log_dir(),
+        host=args.host,
+    )
+    app = build_hub_app(
+        hub,
+        discover=lambda: discover_sources(
+            api_key_file=args.api_key_file, probe_webcams=False
+        ),
+        disk_path=args.disk_path,
+    )
+    print(f"Hub at http://{args.host}:{args.port}")
+    if args.host in ("127.0.0.1", "localhost"):
+        print(
+            "  from another machine: ssh -L "
+            f"{args.port}:127.0.0.1:{args.port} <this machine>, "
+            "or start with --host 0.0.0.0"
+        )
+    print(f"Camera logs: {hub.log_dir}")
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    finally:
+        left = hub.shutdown()
+        if left:
+            print(
+                "Still recording (left running, stop them from their own "
+                f"page): {', '.join(left)}"
+            )
+            for serial, c in hub.children().items():
+                print(f"  {serial}: http://{args.host}:{c.port}/  (pid {c.proc.pid})")
+
+
 def main() -> None:
     """Parse arguments and dispatch to the appropriate sub-command."""
+    if sys.argv[1:2] == ["live-hub"]:
+        print(f"yoto {_get_version()} — live-hub")
+        _run_live_hub(sys.argv[2:])
+        return
     parser = build_parser()
     args = parser.parse_args()
     if args.command is None:

@@ -31,6 +31,8 @@ dependencies = [
     "ultralytics>=8.0",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
+    # yoto live-hub relays each camera's video stream to its tile.
+    "httpx>=0.27",
     # Pipeline pickles are zstd-compressed; pandas needs this to read them.
     "zstandard>=0.21",
     # Ultralytics pulls torch in transitively, but the GPU-resident pipeline
@@ -44,6 +46,8 @@ dependencies = [
     "plotly>=5.0",
     # Motif camera control for `yoto live` (motif:// sources, recording).
     "motifapi>=0.1.10",
+    # motifapi's frame stream imports zmq but does not declare it.
+    "pyzmq>=22",
 ]
 
 [project.optional-dependencies]
@@ -99,6 +103,8 @@ packages = ["src/yoto"]
 # copies it under the package on build.
 [tool.hatch.build.targets.wheel.force-include]
 "models/detect34.pt" = "yoto/models/detect34.pt"
+# The live pages' logo: one file, docs/assets, copied into the wheel.
+"docs/assets/YOTO-LOGO.png" = "yoto/live/static/yoto-logo.png"
 
 # ---------------------------------------------------------------------------
 # Black

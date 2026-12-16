@@ -42,7 +42,7 @@ function makeEl(id) {
     children: [],
     value: (id === "alert-file" || id === "params-file") && SCRIPT !== "nopath"
       ? "/tmp/zone.json"
-      : id === "alert-shape" ? (SCRIPT === "ellipse" ? "ellipse" : "rect") : "",
+      : id.endsWith("-shape") ? (SCRIPT === "ellipse" ? "ellipse" : "rect") : "",
     clientWidth: id === "video" ? 400 : 0,
     clientHeight: id === "video" ? (SCRIPT === "zonefs" ? 400 : 200) : 0,
     checked: true,
@@ -113,7 +113,9 @@ global.fetch = async (url, opts) => {
     return { ok: true, status: 200, statusText: "OK", json: async () => ({
       settings: { enabled: false, dwell_s: 2, rearm: "manual", rearm_empty_s: 30,
                   fill_min_conf: 0.5, rearm_box_conf: 0.3, ids: "12, 67", channel: "#x" },
-      zone: null, image_size: [1600, 800], state: "off", timers: [],
+      zone: { shape: "rect", points: [[10, 10], [20, 20]] },
+      zones: [{ shape: "rect", points: [[10, 10], [20, 20]] }],
+      track_zone: null, image_size: [1600, 800], state: "off", timers: [],
       slack: { state: "ok", problem: null, sent: 0, failed: 0, last_error: null, pending: 0 },
       events: [{ utc: "2026-12-07T10:00:00Z", frame: 5, event: "fire", tag: "12",
                  seconds: 2.0, source: "decoded", slack: "sent" }],
@@ -171,7 +173,8 @@ global.fetch = async (url, opts) => {
           rebuild: { rebuilding: false, errors: 0, last_error: null },
         }
       : url.startsWith("/api/status")
-      ? { running: false, capture_fps: 0, processed_fps: 0, processed: 0, dropped: 0, failed: 0,
+      ? { hub_child: STATUS === "hub", camera: STATUS === "hub" ? "CAM7" : null,
+          running: false, capture_fps: 0, processed_fps: 0, processed: 0, dropped: 0, failed: 0,
           read_errors: 0, sink_errors: 0, tag_count: 0, stalled: false, output_pkl: null,
           still_recording: STATUS === "recording" ? "/rec/000000.mp4" : null,
           recording_codec: STATUS === "recording" ? "highres-hq-fast" : null,
@@ -243,6 +246,28 @@ try {
   result.tagsSeen = seen ? seen.textContent : null;
   const missingEl = document.getElementById("tags-missing");
   result.tagsMissing = missingEl ? missingEl.textContent : null;
+  const camPanel = document.getElementById("camera-panel");
+  result.cameraPanelHidden = camPanel ? camPanel.hidden : null;
+  result.title = document.title || "";
+  if (SCRIPT === "zonedel" || SCRIPT === "zonehover") {
+    const del = createdEls.find(
+      ({ tag, el }) => tag === "button" && el.dataset.index === "0"
+    );
+    const row = createdEls.find(
+      ({ tag, el }) => tag === "li" && el.dataset.index === "0"
+    );
+    result.delFound = !!del;
+    fetches.length = 0;
+    if (SCRIPT === "zonedel" && del) await del.el.dispatch("click");
+    if (SCRIPT === "zonehover" && row) {
+      await row.el.dispatch("mouseenter");
+      await row.el.dispatch("mouseleave");
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    result.requests = fetches;
+    process.stdout.write(JSON.stringify(result));
+    return;
+  }
   if (SCRIPT === "clearnb") {
     const nb = createdEls.find(({ el }) => el.dataset.param === "nb_tags");
     result.nbFound = !!nb;
@@ -306,7 +331,8 @@ try {
       }
       result.overlay = document.getElementById("zone-overlay").innerHTML;
       result.hint = document.getElementById("alert-drawing").textContent;
-      await document.getElementById("alert-close-btn").dispatch("click");
+      const prefix = CLICK.split("-")[0];
+      await document.getElementById(`${prefix}-close-btn`).dispatch("click");
       await new Promise((r) => setTimeout(r, 50));
     }
     if (SCRIPT === "zone" || SCRIPT === "zonefs") {

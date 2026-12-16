@@ -268,6 +268,7 @@ def test_stream_overlay_geometry_at_scale_two():
 
 def test_stream_overlay_draws_yolo_boxes_scaled():
     view = ViewSink(scale=2, max_fps=1000.0)
+    view.show_yolo = True
     yolo_row = {
         "box_x1": 20.0,
         "box_y1": 20.0,
@@ -526,19 +527,24 @@ def _overlay_colours(view: ViewSink) -> set[tuple[int, int, int]]:
     return {tuple(int(c) for c in px) for px in out.reshape(-1, 3) if px.max() > 10}
 
 
-def test_every_overlay_layer_is_drawn_by_default():
-    # Blue-ish YOLO box, amber quad, green centre+label: three layers.
+def test_only_tag_ids_are_drawn_by_default():
+    # Blue-ish YOLO box, amber quad, green centre+label: by default only
+    # the tag ids, so a crowded view stays readable.
     view = ViewSink()
     colours = _overlay_colours(view)
-    assert (255, 100, 0) in colours, "YOLO box missing"
-    assert (0, 200, 255) in colours, "corner quad missing"
+    assert (255, 100, 0) not in colours, "YOLO box drawn by default"
+    assert (0, 200, 255) not in colours, "corner quad drawn by default"
     assert (0, 255, 0) in colours, "tag id marker missing"
+    view.show_yolo = view.show_quads = True
+    colours = _overlay_colours(view)
+    assert (255, 100, 0) in colours and (0, 200, 255) in colours
 
 
 def test_each_overlay_layer_can_be_turned_off_on_its_own():
     # Display-only toggles: turning a layer off must remove exactly that
     # layer and leave the others drawing.
     view = ViewSink()
+    view.show_quads = True
 
     view.show_yolo = False
     colours = _overlay_colours(view)
@@ -693,7 +699,11 @@ def test_a_raising_estimator_never_breaks_the_view():
 
 class _StubAlert:
     def __init__(self, zone):
+        from yoto.live.zone import Zones
+
         self.zone = zone
+        self.zones = None if zone is None else Zones((zone,))
+        self.track_zone = None
 
 
 @pytest.mark.parametrize(

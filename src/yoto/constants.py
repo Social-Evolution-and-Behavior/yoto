@@ -848,6 +848,10 @@ LIVE_ALERT_EVENTS_KEPT: int = 20
 #: Zone outline on the live stream: BGR yellow, thickness in stream pixels.
 LIVE_ALERT_ZONE_COLOR: tuple[int, int, int] = (0, 215, 255)
 LIVE_ALERT_ZONE_THICKNESS: int = 2
+#: The tracking area's outline on the live view (BGR grey).
+LIVE_TRACK_AREA_COLOR: tuple[int, int, int] = (160, 160, 160)
+#: Line width of the alert zone the mouse is on in the page's zone list.
+LIVE_ALERT_ZONE_HIGHLIGHT_THICKNESS: int = 5
 #: A frame timestamp above this (2001-09-09) is an epoch time, not seconds
 #: since the start of a video (replayed Motif recordings carry epoch times).
 LIVE_ALERT_EPOCH_LIKE_S: float = 1e9

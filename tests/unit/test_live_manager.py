@@ -1904,7 +1904,11 @@ def test_the_estimator_is_the_first_sink_so_the_view_sees_its_answer():
     _run_with_patched_session(_capture, save_tracking=False)
 
     sinks = seen["sinks"]
-    assert isinstance(sinks[0], TrackEstimator)
+    # Wrapped by the tracking-area filter, which hands it the rows inside.
+    from yoto.live.sinks import AreaFilter
+
+    assert isinstance(sinks[0], AreaFilter)
+    assert isinstance(sinks[0]._inner, TrackEstimator)
 
 
 def test_the_estimator_runs_even_with_save_tracking_false():
@@ -1922,7 +1926,9 @@ def test_the_estimator_runs_even_with_save_tracking_false():
 
     _run_with_patched_session(_capture, save_tracking=False)
 
-    assert any(isinstance(s, TrackEstimator) for s in seen["sinks"])
+    assert any(
+        isinstance(getattr(s, "_inner", s), TrackEstimator) for s in seen["sinks"]
+    )
     from yoto.live.sinks import PickleSink
 
     assert not any(isinstance(s, PickleSink) for s in seen["sinks"])
@@ -2062,7 +2068,7 @@ def test_the_alert_sink_runs_right_after_the_estimator(monkeypatch, tmp_path):
     from yoto.live.track import TrackEstimator
 
     sinks, sender, _ = _alert_session(monkeypatch, tmp_path, save=False)
-    assert isinstance(sinks[0], TrackEstimator)
+    assert isinstance(getattr(sinks[0], "_inner", None), TrackEstimator)
     assert isinstance(sinks[1], AlertSink)
     assert len(sender.sent) == 1
     channel, text = sender.sent[0]

@@ -7,13 +7,14 @@
 </head>
 <body>
   <header>
+    <img id="logo" class="logo-small" src="/logo.png" alt="YOTO">
     <h1>yoto live</h1>
     <span id="session-state" class="badge">idle</span>
   </header>
 
   <main>
     <div class="col">
-    <section class="panel">
+    <section class="panel" id="camera-panel">
       <h2>Camera</h2>
       <ul id="source-list"></ul>
       <button id="rescan-btn">Rescan</button>
@@ -74,8 +75,8 @@
         </div>
         <fieldset id="overlay-toggles">
           <legend>Overlay</legend>
-          <label><input type="checkbox" id="overlay-yolo" checked> YOLO boxes</label>
-          <label><input type="checkbox" id="overlay-quads" checked> Tag quads</label>
+          <label><input type="checkbox" id="overlay-yolo"> YOLO boxes</label>
+          <label><input type="checkbox" id="overlay-quads"> Tag quads</label>
           <label><input type="checkbox" id="overlay-ids" checked> Tag IDs</label>
           <p class="muted">Display only — detection and the saved data
           are unaffected.</p>
@@ -141,6 +142,31 @@
       </div>
     </section>
 
+    <section class="panel" id="area-panel">
+      <h2>Tracking area <span id="area-state" class="badge">whole frame</span></h2>
+      <p class="muted">Live tracking and the alert ignore tags outside it.
+      Recorded data keeps every detection.</p>
+      <label>Shape
+        <select id="area-shape">
+          <option value="ellipse">ellipse (4+ points on its edge)</option>
+          <option value="rect">rectangle (2 corners)</option>
+          <option value="polygon">polygon (3+ points)</option>
+        </select>
+      </label>
+      <div class="row">
+        <button id="area-draw-btn" type="button">Draw area</button>
+        <button id="area-close-btn" type="button">Finish shape</button>
+        <button id="area-clear-btn" type="button">Clear area</button>
+      </div>
+      <p id="area-drawing" class="muted"></p>
+      <label>Area file (path on the yoto machine)
+        <input type="text" id="area-file" placeholder="/path/area.json"></label>
+      <div class="row">
+        <button id="area-save-btn" type="button">Save</button>
+        <button id="area-load-btn" type="button">Load</button>
+      </div>
+    </section>
+
     <section class="panel" id="alert-panel">
       <h2>Zone alert <span id="alert-state" class="badge">off</span></h2>
       <label>Shape
@@ -151,11 +177,14 @@
         </select>
       </label>
       <div class="row">
-        <button id="alert-draw-btn" type="button">Draw zone</button>
+        <button id="alert-draw-btn" type="button">Add zone</button>
         <button id="alert-close-btn" type="button">Finish shape</button>
-        <button id="alert-clear-btn" type="button">Clear zone</button>
+        <button id="alert-clear-btn" type="button">Clear zones</button>
       </div>
       <p id="alert-drawing" class="muted"></p>
+      <p class="muted">One alert for all zones; each must lie inside the
+      tracking area.</p>
+      <ul id="alert-zones" class="zone-list"></ul>
       <label><input type="checkbox" id="alert-enabled"> Alert enabled</label>
       <label>Slack channel <input type="text" id="alert-channel" placeholder="#channel"></label>
       <label title="How long a tag must stay in the zone before the Slack message">Time in zone (s) <input type="number" id="alert-dwell" min="0.1" max="3600" step="0.1"></label>

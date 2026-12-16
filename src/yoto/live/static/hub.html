@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>yoto live hub</title>
+  <link rel="stylesheet" href="/static/hub.css">
+</head>
+<body>
+<header>
+  <img id="logo" src="/logo.png" alt="YOTO">
+  <h1>yoto live</h1>
+  <span class="badge" id="state">idle</span>
+  <span class="badge" id="count"></span>
+</header>
+<div class="page">
+  <p id="error" class="error"></p>
+
+  <div class="frame">
+    <p><b>Local Cameras</b> <button id="rescan-btn" class="small-btn" type="button">Rescan</button></p>
+    <div id="camlist"></div>
+  </div>
+
+  <div class="frame">
+    <div style="text-align:center"><button id="rec" type="button">● Record</button></div>
+    <div class="grid">
+      <span>Filename</span><input type="text" id="fname" value="experiment">
+      <span>Recording Duration</span><input type="text" id="duration" placeholder="hh:mm:ss (empty = until Stop)">
+      <span>Recording Codec</span>
+      <select id="codec">
+        <option value="highres-hq-fast">highres-hq-fast</option>
+        <option value="hq-fast">hq-fast</option>
+      </select>
+    </div>
+    <div class="yoto">
+      <span class="h">Live tracking</span>
+      <div class="grid">
+        <span>Track while recording</span>
+        <label><input type="checkbox" id="track-toggle" checked> on for every connected camera</label>
+        <span>Parameter file</span>
+        <div class="inline">
+          <input type="text" id="params-all-file" placeholder="/path/params.json">
+          <button id="params-all-btn" type="button">Load for all cameras</button>
+        </div>
+        <span>Zone alert (Slack)</span><span class="small">set per camera on its own page</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="frame">
+    <p><b>Monitor</b></p>
+    <div class="mon" id="mon"></div>
+  </div>
+
+  <div class="tiles" id="tiles"></div>
+  <p class="small muted">Folder per camera = Filename + start date/time + camera serial,
+  so runs never overwrite. A recording stops only with a Stop button.</p>
+</div>
+<script src="/static/hub.js"></script>
+</body>
+</html>

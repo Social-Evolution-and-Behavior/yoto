@@ -4,10 +4,21 @@
 
 ### Added
 
+- **`yoto live-hub`**: one page for every Motif camera, laid out like
+  Motif's own. Each connected camera runs its own `yoto live` (own model,
+  own port); Record all, one parameter file for all cameras, a GPU/CPU/RAM/
+  disk monitor with per-camera frame rates, and a tile per camera that
+  opens its own page. Ctrl-C never stops a recording.
+- `yoto live`: a **tracking area** (detections outside it are ignored live;
+  saved data keeps everything) and **several alert zones** acting as one,
+  each deletable on its own from a list. Old single-zone files still load.
+- `yoto live`: the overlay starts with tag ids only (YOLO boxes and tag
+  quads off); the YOTO logo in the page header.
 - `make install-apriltag` (`scripts/install_apriltag.sh`) builds and
   installs the LSEB AprilTag fork into the active environment in one step;
   `make install-all` installs yoto and then AprilTag.
-- `motifapi` is now a dependency (it is on PyPI), so `pip install` brings
+- `motifapi` (and `pyzmq`, which its frame stream needs but does not
+  declare) are now dependencies, so `pip install` brings
   everything `yoto live` needs for Motif cameras. The browser's webcam probe
   no longer opens video devices that do not exist, and keeps OpenCV quiet.
 - `yoto live` reaches the Motif on its own computer with no key file: for

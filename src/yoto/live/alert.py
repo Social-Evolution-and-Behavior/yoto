@@ -19,19 +19,13 @@ from typing import Any, Optional
 
 from yoto.constants import (
     LIVE_ALERT_EPOCH_LIKE_S,
-    COL_BOX_X1,
-    COL_BOX_X2,
-    COL_BOX_Y1,
-    COL_BOX_Y2,
-    COL_CENTER_X,
-    COL_CENTER_Y,
     LIVE_ALERT_DRAIN_S,
     LIVE_ALERT_EVENTS_KEPT,
     LIVE_ALERT_MAX_ERRORS,
 )
-from yoto.live.sinks import FrameResult
+from yoto.live.sinks import FrameResult, row_center
 from yoto.live.slack import SlackSender
-from yoto.live.zone import AlertSettings, DwellAlert, Fire, Zone
+from yoto.live.zone import AlertSettings, DwellAlert, Fire, Zone, Zones
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +56,8 @@ class AlertController:
         self._started = False
         self._lock = threading.RLock()
         self._settings = settings or AlertSettings.defaults()
-        self._zone: Optional[Zone] = None
+        self._zones: Optional[Zones] = None
+        self._area: Optional[Zone] = None
         self._image_size: Optional[list[int]] = None
         self._dwell = DwellAlert()
         self._events: collections.deque = collections.deque(
@@ -77,8 +72,20 @@ class AlertController:
 
     @property
     def zone(self) -> Optional[Zone]:
+        """The first alert zone (kept for callers that know only one)."""
         with self._lock:
-            return self._zone
+            return None if self._zones is None else self._zones.parts[0]
+
+    @property
+    def zones(self) -> Optional[Zones]:
+        with self._lock:
+            return self._zones
+
+    @property
+    def track_zone(self) -> Optional[Zone]:
+        """The tracking area: detections outside it are ignored live."""
+        with self._lock:
+            return self._area
 
     def _get_sender(self) -> SlackSender:
         if self._sender is None:
@@ -98,7 +105,9 @@ class AlertController:
             timers = sorted(self._dwell.timers.items(), key=lambda kv: -kv[1])
             return {
                 "settings": settings,
-                "zone": self._zone.to_dict() if self._zone else None,
+                "zone": self._zones.parts[0].to_dict() if self._zones else None,
+                "zones": self._zones.to_list() if self._zones else [],
+                "track_zone": self._area.to_dict() if self._area else None,
                 "image_size": list(self._image_size) if self._image_size else None,
                 "state": state,
                 "timers": [
@@ -129,10 +138,34 @@ class AlertController:
                 self._dwell.rearm()
 
     def set_zone(self, d: Optional[dict]) -> None:
+        self.set_zones(None if d is None else [d])
+
+    def set_zones(self, items: Optional[list]) -> None:
+        """Replace every alert zone; ``None`` or ``[]`` clears them."""
+        zones = Zones.from_list(items) if items else None
         with self._lock:
-            zone = None if d is None else Zone.from_dict(d)
-            self._zone = zone
+            _check_nested(zones, self._area)
+            self._zones = zones
             self._dwell.reset_timers()
+
+    def remove_zone(self, index: int) -> None:
+        with self._lock:
+            parts = list(self._zones.parts) if self._zones else []
+            if not 0 <= index < len(parts):
+                raise ValueError(f"no alert zone {index}")
+            del parts[index]
+            self._zones = Zones(tuple(parts)) if parts else None
+            self._dwell.reset_timers()
+
+    def set_track_zone(self, d: Optional[dict]) -> None:
+        area = None if d is None else Zone.from_dict(d)
+        with self._lock:
+            if self._zones is not None and not self._zones.inside(area):
+                raise ValueError(
+                    "an alert zone would be outside this tracking area: "
+                    "clear or redraw the alert zones first"
+                )
+            self._area = area
 
     def rearm(self) -> None:
         with self._lock:
@@ -142,8 +175,9 @@ class AlertController:
     def note_image_size(self, size: list[int]) -> None:
         with self._lock:
             if self._image_size is not None and self._image_size != size:
-                if self._zone is not None:
-                    self._zone = None
+                if self._zones is not None or self._area is not None:
+                    self._zones = None
+                    self._area = None
                     self._dwell.reset_timers()
                     logger.warning("zone cleared: image size changed")
                     self._log_event(
@@ -159,7 +193,7 @@ class AlertController:
             data = {
                 "version": 1,
                 "image_size": self._image_size,
-                "zone": self._zone.to_dict() if self._zone else None,
+                "zones": self._zones.to_list() if self._zones else [],
                 "settings": {**s._asdict(), "ids": _ids_text(s.ids)},
             }
         with open(os.path.expanduser(path), "w", encoding="utf-8") as fh:
@@ -173,7 +207,10 @@ class AlertController:
             if not isinstance(data, dict) or data.get("version") != 1:
                 raise ValueError("not a zone alert file")
             size = data.get("image_size")
-            zone = None if data.get("zone") is None else Zone.from_dict(data["zone"])
+            items = data.get("zones")
+            if items is None and data.get("zone") is not None:
+                items = [data["zone"]]  # a file from before several zones
+            zones = Zones.from_list(items) if items else None
             raw = dict(data.get("settings") or {})
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"cannot read {path}: {exc}") from None
@@ -185,12 +222,48 @@ class AlertController:
                         f"file is for a {size[0]}x{size[1]} image, "
                         f"this one is {self._image_size[0]}x{self._image_size[1]}"
                     )
+            _check_nested(zones, self._area)
             new = self._settings.validated(raw)
             self._settings = new
-            self._zone = zone
+            self._zones = zones
             if self._image_size is None and size is not None:
                 self._image_size = [int(size[0]), int(size[1])]
             self._dwell.reset_timers()
+
+    def save_track_zone(self, path: str) -> None:
+        with self._lock:
+            data = {
+                "version": 1,
+                "kind": "tracking area",
+                "image_size": self._image_size,
+                "zone": self._area.to_dict() if self._area else None,
+            }
+        with open(os.path.expanduser(path), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+
+    def load_track_zone(self, path: str) -> None:
+        try:
+            with open(os.path.expanduser(path), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"cannot read {path}: {exc}") from None
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or data.get("kind") != "tracking area"
+        ):
+            raise ValueError(f"{path} is not a tracking area file")
+        size = data.get("image_size")
+        with self._lock:
+            if size is not None and self._image_size is not None:
+                if list(size) != self._image_size:
+                    raise ValueError(
+                        f"file is for a {size[0]}x{size[1]} image, "
+                        f"this one is {self._image_size[0]}x{self._image_size[1]}"
+                    )
+            self.set_track_zone(data.get("zone"))
+            if self._image_size is None and size is not None:
+                self._image_size = [int(size[0]), int(size[1])]
 
     # -- sessions ----------------------------------------------------------
 
@@ -314,7 +387,7 @@ class AlertController:
         """One frame of alert work (called by the sink)."""
         with self._lock:
             s = self._settings
-            zone = self._zone
+            zone = self._zones
             if zone is None or not s.enabled or self._disabled:
                 return
             confs = [
@@ -344,15 +417,17 @@ class AlertController:
         logger.warning("zone alert switched off after repeated errors")
 
 
-def _box_conf(row: dict, zone: Zone) -> Optional[float]:
+def _check_nested(zones: Optional[Zones], area: Optional[Zone]) -> None:
+    if zones is not None and not zones.inside(area):
+        raise ValueError("every alert zone must be inside the tracking area")
+
+
+def _box_conf(row: dict, zone: "Zone | Zones") -> Optional[float]:
     """The row's confidence if its centre is in the zone, else ``None``."""
-    if COL_CENTER_X in row and COL_CENTER_Y in row:
-        cx, cy = float(row[COL_CENTER_X]), float(row[COL_CENTER_Y])
-    elif not all(c in row for c in (COL_BOX_X1, COL_BOX_Y1, COL_BOX_X2, COL_BOX_Y2)):
+    c = row_center(row)
+    if c is None:
         return None
-    else:
-        cx = 0.5 * (float(row[COL_BOX_X1]) + float(row[COL_BOX_X2]))
-        cy = 0.5 * (float(row[COL_BOX_Y1]) + float(row[COL_BOX_Y2]))
+    cx, cy = c
     if not zone.contains(cx, cy):
         return None
     conf = row.get("confidence")

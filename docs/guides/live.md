@@ -227,6 +227,38 @@ killed mid-run loses at most one interval and leaves its parts behind.
 
 For any other source, pass `--output-dir`.
 
+## Several cameras: `yoto live-hub`
+
+```bash
+yoto live-hub --yoloweights /path/best.pt
+```
+
+opens one page (port 8090, the YOTO logo at the top) listing every
+camera of the Motif host:
+
+- **Connect** starts a separate `yoto live` for that camera — its own
+  process, its own model on the GPU, its own port (8100 and up) — so
+  cameras never share a detector, and one crashing leaves the others
+  running. **Disconnect** stops it; while it records it asks first.
+- **Record** starts every connected camera; each recording is named
+  `<Filename>_<date_time>_<serial>`, so runs never overwrite. Duration,
+  codec and *Track while recording* apply to all.
+- **Load for all cameras** loads one parameter file into every camera.
+- **Monitor**: GPU, GPU memory (and per camera), CPU, RAM, free disk,
+  and per camera the recording and tracking frame rates, dropped frames
+  and whether it keeps up.
+- One tile per camera: its video, status, tags, alert state and output
+  path. Click it to open that camera's own page — the usual yoto live
+  page, where it can record on its own and where its tracking area,
+  alert zones and parameters are set (per camera).
+
+Every option `yoto live-hub` does not know itself is passed to each
+camera's `yoto live` (e.g. `--yoloweights`, `--tag-classifier`,
+`--alert-file`); a typo fails at once. A Ctrl-C on the hub stops the
+cameras that are not recording and leaves recording ones running (it
+lists them); a recording only stops from a Stop button. Each camera's
+log is in `~/.cache/yoto/live-hub/<serial>.log`.
+
 ## Three ways to run it
 
 | Goal | Command shape |
@@ -483,7 +515,7 @@ on the page. Another file can be named with `--slack-token-file`.
 ### Drawing the zone and switching it on
 
 Start a session so the page knows the image size, then in the **Zone
-alert** panel pick a shape and press **Draw zone**:
+alert** panel pick a shape and press **Add zone**:
 
 - **rectangle**: click two opposite corners;
 - **ellipse / circle**: click at least four points around its edge, then
@@ -493,7 +525,28 @@ alert** panel pick a shape and press **Draw zone**:
 - **polygon**: click at least three corners, then **Finish shape**.
 
 Each click is marked on the video as you go, with the outline so far.
-The finished zone is outlined in yellow on the video. Set the channel (the alert refuses to switch
+The finished zone is outlined in yellow on the video. Press **Add zone**
+again for another one: all the zones act as one — a tag in any of them
+counts, and one message is sent. Each zone is listed under the buttons
+with a **×** that deletes only that zone; pointing at a row draws that
+zone thicker on the video. **Clear zones** removes them all. Files from
+before several zones (one `"zone"`) still load.
+
+### Tracking area
+
+The **Tracking area** panel (above the alert) draws the region the live
+tracking looks at, outlined in grey — typically an ellipse round the
+arena, so nothing outside it (the wall, a reflection) is tracked or can
+trigger the alert. Detections outside it are ignored by the live
+tracking and the alert only: **the saved data keeps every detection**,
+so `yoto clean` still sees the whole frame. Every alert zone must lie
+inside the tracking area; the page refuses one that does not. The area
+has its own **Save** / **Load** file, the same format as Lehnsherr's
+`ROI.json`.
+
+### Switching it on
+
+Set the channel (the alert refuses to switch
 on without one), tick **Alert enabled**, and the alert is armed. Every new
 session starts armed. **Save** writes the zone and every
 setting to a JSON file (never the token); **Load** reads one back, and

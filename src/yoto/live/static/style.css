@@ -105,3 +105,9 @@ h3 { font-size: .75rem; text-transform: uppercase; color: var(--muted);
 #video-wrap:fullscreen #video-stage { width: 100%; height: 100%; }
 #zone-overlay .pt { fill: #00d7ff; stroke: #000; }
 #zone-overlay .edge { fill: none; stroke: #00d7ff; stroke-dasharray: 6 4; }
+.logo-small { height: 22px; width: auto; opacity: .85; }
+.zone-list { list-style: none; padding: 0; margin: .25rem 0; }
+.zone-list li { display: flex; align-items: center; gap: .5rem; padding: .1rem .25rem;
+  border-radius: 4px; }
+.zone-list li:hover { background: rgba(255, 215, 0, .12); }
+.zone-del { padding: 0 .45rem; line-height: 1.2; }

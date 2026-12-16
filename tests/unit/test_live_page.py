@@ -14,6 +14,7 @@ have it) — a skipped test is honest, a grep that always passes is not.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -85,7 +86,10 @@ def test_the_script_asks_for_no_element_the_page_lacks():
         ("alert-load-btn", "/api/alert/load"),
         ("params-save-btn", "/api/params/save"),
         ("params-load-btn", "/api/params/load"),
-        ("alert-clear-btn", "/api/alert/zone"),
+        ("alert-clear-btn", "/api/alert/zones"),
+        ("area-clear-btn", "/api/area/zone"),
+        ("area-save-btn", "/api/area/save"),
+        ("area-load-btn", "/api/area/load"),
     ],
 )
 def test_a_control_issues_the_request_it_promises(control, endpoint):
@@ -184,20 +188,24 @@ def test_going_fullscreen_asks_the_server_for_nothing():
     assert result["requests"] == [], result["requests"]
 
 
+NEW_RECT = {"shape": "rect", "points": [[200, 100], [600, 300]]}
+#: The alert zone the probe's server already has (see dom_probe.js).
+HAD = {"shape": "rect", "points": [[10, 10], [20, 20]]}
+
+
+def _puts(result, url):
+    return [r for r in result["requests"] if r["url"] == url and r["method"] == "PUT"]
+
+
 def test_zone_click_maps_to_full_resolution():
     # The video is shown at 400x200 but the frame is 1600x800: a click
     # must land on the full-resolution pixel the detector works in.
     result = _click("alert-draw-btn", script="zone")
     assert result["clickError"] is None, result["clickError"]
-    puts = [
-        r
-        for r in result["requests"]
-        if r["url"] == "/api/alert/zone" and r["method"] == "PUT"
-    ]
+    puts = _puts(result, "/api/alert/zones")
     assert len(puts) == 1, result["requests"]
-    assert puts[0]["body"] == {
-        "zone": {"shape": "rect", "points": [[200, 100], [600, 300]]}
-    }
+    # a new alert zone is added to the ones already there
+    assert puts[0]["body"] == {"zones": [HAD, NEW_RECT]}
 
 
 def test_zone_click_skips_the_fullscreen_letterbox():
@@ -205,15 +213,58 @@ def test_zone_click_skips_the_fullscreen_letterbox():
     # picture in a square box has bars above and below: clicks must be
     # measured from the picture, not from the element.
     result = _click("alert-draw-btn", script="zonefs")
-    puts = [
-        r
-        for r in result["requests"]
-        if r["url"] == "/api/alert/zone" and r["method"] == "PUT"
-    ]
+    puts = _puts(result, "/api/alert/zones")
     assert len(puts) == 1, result["requests"]
-    assert puts[0]["body"] == {
-        "zone": {"shape": "rect", "points": [[200, 100], [600, 300]]}
-    }
+    assert puts[0]["body"] == {"zones": [HAD, NEW_RECT]}
+
+
+def test_the_tracking_area_is_drawn_on_its_own_route():
+    result = _click("area-draw-btn", script="zone")
+    assert result["clickError"] is None, result["clickError"]
+    assert _puts(result, "/api/alert/zones") == []
+    puts = _puts(result, "/api/area/zone")
+    assert len(puts) == 1, result["requests"]
+    assert puts[0]["body"] == {"zone": NEW_RECT}
+
+
+def test_each_alert_zone_has_its_own_delete_button():
+    result = _click("", script="zonedel")
+    assert result["delFound"], "no × button for alert zone 0"
+    dels = [r for r in result["requests"] if r["method"] == "DELETE"]
+    assert [r["url"] for r in dels] == ["/api/alert/zones/0"]
+
+
+def test_hovering_a_zone_row_highlights_it_on_the_view():
+    result = _click("", script="zonehover")
+    views = _puts(result, "/api/view")
+    assert [v["body"] for v in views] == [
+        {"highlight_zone": 0},
+        {"highlight_zone": None},
+    ]
+
+
+def test_a_camera_started_by_the_hub_hides_the_camera_panel():
+    hub = _click("", status="hub")
+    assert hub["cameraPanelHidden"] is True
+    assert "CAM7" in hub["title"]
+    alone = _click("")
+    assert alone["cameraPanelHidden"] is False
+
+
+def test_the_overlay_starts_with_tag_ids_only():
+    html = (_STATIC / "index.html").read_text()
+    for box, on in (
+        ("overlay-ids", True),
+        ("overlay-yolo", False),
+        ("overlay-quads", False),
+    ):
+        tag = re.search(rf'<input[^>]*id="{box}"[^>]*>', html).group(0)
+        assert ("checked" in tag) is on, tag
+
+
+def test_the_page_has_a_small_yoto_logo():
+    html = (_STATIC / "index.html").read_text()
+    assert re.search(r'<img[^>]*id="logo"[^>]*src="/logo.png"', html)
 
 
 def test_save_without_a_path_asks_for_one_instead_of_requesting():
@@ -248,9 +299,9 @@ def test_an_ellipse_is_drawn_from_four_edge_clicks_shown_on_the_image():
     result = _click("alert-draw-btn", script="ellipse")
     assert result["overlay"].count("<circle") == 4, result["overlay"]
     assert "Finish shape" in result["hint"], result["hint"]
-    puts = [r for r in result["requests"] if r["url"] == "/api/alert/zone"]
+    puts = _puts(result, "/api/alert/zones")
     assert puts, result["requests"]
-    zone = puts[0]["body"]["zone"]
+    zone = puts[0]["body"]["zones"][-1]
     assert zone["shape"] == "ellipse" and len(zone["points"]) == 4
 
 

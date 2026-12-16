@@ -91,6 +91,58 @@ class Zone(NamedTuple):
         cx, cy = (xa + xb) / 2, (ya + yb) / 2
         return ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0
 
+    def outline(self, n: int = 72, per_edge: int = 20) -> list[tuple[float, float]]:
+        """Points along the edge: *n* round an ellipse, *per_edge* per side."""
+        if self.shape == "ellipse":
+            (xa, ya), (xb, yb) = self.points
+            cx, cy = (xa + xb) / 2, (ya + yb) / 2
+            rx, ry = abs(xb - xa) / 2, abs(yb - ya) / 2
+            return [
+                (
+                    cx + rx * math.cos(2 * math.pi * k / n),
+                    cy + ry * math.sin(2 * math.pi * k / n),
+                )
+                for k in range(n)
+            ]
+        if self.shape == "rect":
+            (xa, ya), (xb, yb) = self.points
+            corners = [(xa, ya), (xb, ya), (xb, yb), (xa, yb)]
+        else:
+            corners = list(self.points)
+        out = []
+        for i, (x1, y1) in enumerate(corners):
+            x2, y2 = corners[(i + 1) % len(corners)]
+            out += [
+                (x1 + (x2 - x1) * k / per_edge, y1 + (y2 - y1) * k / per_edge)
+                for k in range(per_edge)
+            ]
+        return out
+
+    def inside(self, other: "Zone") -> bool:
+        """Is this whole zone inside *other* (checked along its edge)?"""
+        return all(other.contains(x, y) for x, y in self.outline())
+
+
+class Zones(NamedTuple):
+    """Several alert zones acting as one: a tag in any of them counts."""
+
+    parts: tuple[Zone, ...]
+
+    @classmethod
+    def from_list(cls, items: Any) -> "Zones":
+        if not isinstance(items, (list, tuple)) or not items:
+            raise ValueError("zones must be a non-empty list of zones")
+        return cls(tuple(Zone.from_dict(d) for d in items))
+
+    def contains(self, x: float, y: float) -> bool:
+        return any(z.contains(x, y) for z in self.parts)
+
+    def inside(self, other: Optional[Zone]) -> bool:
+        return other is None or all(z.inside(other) for z in self.parts)
+
+    def to_list(self) -> list[dict]:
+        return [z.to_dict() for z in self.parts]
+
 
 def fit_ellipse(
     pts: Sequence[tuple[float, float]],
@@ -259,7 +311,7 @@ class DwellAlert:
         t: float,
         positions: Mapping[str, Any],
         box_confs_in_zone: Sequence[float],
-        zone: Zone,
+        zone: "Zone | Zones",
         settings: AlertSettings,
     ) -> Optional[Fire]:
         self.auto_rearmed = False
@@ -327,7 +379,7 @@ class DwellAlert:
         t: float,
         positions: Mapping[str, Any],
         box_confs_in_zone: Sequence[float],
-        zone: Zone,
+        zone: "Zone | Zones",
         settings: AlertSettings,
     ) -> None:
         if settings.rearm != "auto":
