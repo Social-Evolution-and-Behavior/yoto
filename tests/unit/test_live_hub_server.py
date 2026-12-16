@@ -80,8 +80,8 @@ class FakeHub:
 
 def _discover():
     return [
-        DiscoveredSource("motif", "motif://localhost/A", "A", "", True),
-        DiscoveredSource("motif", "motif://localhost/B", "B", "", True),
+        DiscoveredSource("motif", "motif://localhost/A", "localhost / A", "", True),
+        DiscoveredSource("motif", "motif://localhost/B", "localhost / B", "", True),
         DiscoveredSource("webcam", "webcam://0", "cam 0", "", True),
     ]
 

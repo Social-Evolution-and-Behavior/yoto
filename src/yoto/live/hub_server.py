@@ -26,6 +26,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from yoto.live.hub import serial_of
 from yoto.live.server import logo_path
 
 logger = logging.getLogger(__name__)
@@ -93,8 +94,10 @@ def build_hub_app(
 
     def _sources() -> dict[str, str]:
         if cache["sources"] is None:
+            # Keyed by serial (the label "host / SERIAL" has a slash, which
+            # no URL path segment can carry).
             cache["sources"] = {
-                s.label: s.spec
+                serial_of(s.spec): s.spec
                 for s in discover()
                 if s.kind == "motif" and s.reachable and not s.spec.endswith("/")
             }
