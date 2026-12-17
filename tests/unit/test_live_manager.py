@@ -2099,3 +2099,63 @@ def test_a_hub_camera_previews_until_a_recording_gives_it_a_place_to_save(
     session_manager.stop()
     assert seen == [None]
     assert session_manager.status().last_error is None
+
+
+def test_a_recording_motif_ends_by_itself_is_reported_as_ended(monkeypatch, tmp_path):
+    """A recording can end without the Stop control: a Motif duration
+    limit, a full disk, the Motif web UI.  The page (and the hub) read
+    ``status().still_recording``, so it has to follow the camera, not
+    this process's memory of having started it -- otherwise the hub keeps
+    showing "recording" and a Stop button after Motif has finished.  The
+    camera then goes back to the monitor view, as after Stop.
+    """
+    from yoto.live import manager as live_manager
+
+    monkeypatch.setattr(live_manager, "RECORDING_WATCH_INTERVAL", 0.1)
+    opened = threading.Event()
+    mgr, calls, state = _motif_manager(monkeypatch, tmp_path, opened=opened)
+    mgr.start(SessionSpec(source=MOTIF_SOURCE, save_tracking=False))
+    assert opened.wait(10.0)
+    opened.clear()
+    try:
+        mgr.restart_with_recording("gui-chosen-codec")
+        assert opened.wait(10.0)
+        assert mgr.status().still_recording is not None
+
+        state["filename"] = None  # Motif's duration limit ends it
+        deadline = time.monotonic() + 10.0
+        while mgr.status().still_recording is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert mgr.status().still_recording is None, "still reported as recording"
+        assert _wait_monitoring(mgr), "the monitor view did not come back"
+        assert [c for c in calls if c[0] == "stop"] == [], "yoto must not stop it"
+    finally:
+        mgr.stop()
+
+
+def test_an_unreachable_camera_is_still_reported_as_recording(monkeypatch, tmp_path):
+    """Not knowing is not the same as ended: while Motif does not answer,
+    the recording stays reported (the hub then refuses a plain disconnect
+    and Ctrl-C leaves it running)."""
+    from yoto.live import manager as live_manager
+    from yoto.live import motif as live_motif
+
+    monkeypatch.setattr(live_manager, "RECORDING_WATCH_INTERVAL", 0.1)
+    opened = threading.Event()
+    mgr, _, state = _motif_manager(monkeypatch, tmp_path, opened=opened)
+    mgr.start(SessionSpec(source=MOTIF_SOURCE, save_tracking=False))
+    assert opened.wait(10.0)
+    opened.clear()
+    try:
+        mgr.restart_with_recording("gui-chosen-codec")
+        assert opened.wait(10.0)
+        filename = mgr.status().still_recording
+
+        def _unreachable(api, serial):
+            raise OSError("motif host unreachable")
+
+        monkeypatch.setattr(live_motif, "active_recording_filename", _unreachable)
+        time.sleep(1.0)
+        assert mgr.status().still_recording == filename
+    finally:
+        mgr.stop()

@@ -50,6 +50,12 @@ CONTROL_LOCK_TIMEOUT: float = 2.0
 #: stream can stall for a read timeout when its recording ends.
 VIEW_RESTORE_TIMEOUT: float = 120.0
 
+#: Seconds between asks to the camera while a recording of ours is
+#: believed running.  A recording ends by routes yoto never sees (a Motif
+#: duration limit, a full disk, the Motif web UI); without asking, the
+#: page and the hub would show "recording" forever after it ended.
+RECORDING_WATCH_INTERVAL: float = 2.0
+
 CONTROL_BUSY_MESSAGE = (
     "Recording control is busy with another recording operation; "
     "nothing was changed. Try again in a moment."
@@ -527,6 +533,9 @@ class SessionManager:
         #: Held by the background view restore, so a slow wind-down
         #: cannot stack restorers.
         self._restore_lock = threading.Lock()
+        #: Asks the camera whether our recording is still running; see
+        #: ``_watch_recording``.  One at a time, started on demand.
+        self._watch_thread: threading.Thread | None = None
         #: Bumped per session.  A worker winding down still reports its
         #: output path and its final counters, and those callbacks can
         #: land after the next session has started — the stale path then
@@ -661,6 +670,9 @@ class SessionManager:
                 self._recording_codec = getattr(self._args, "recording_codec", None)
             elif not self._recording_started:
                 self._recording_codec = None
+            watch = self._recording_started
+        if watch:
+            self._ensure_recording_watch()
 
     def _on_holder(self, holder: DetectorHolder) -> None:
         with self._lock:
@@ -970,6 +982,7 @@ class SessionManager:
                     # one has been running since before this click, and
                     # its clock must not restart.
                     self._recording_since = time.time()
+            self._ensure_recording_watch()
             # A configured output directory wins: yoto may be running
             # somewhere that cannot write beside the recording, and
             # ``resolve_output_dirs`` then makes a folder named after the
@@ -1059,6 +1072,72 @@ class SessionManager:
             ).start()
         finally:
             self._control_lock.release()
+
+    def _ensure_recording_watch(self) -> None:
+        """Start ``_watch_recording`` unless one is already running."""
+        with self._lock:
+            if self._watch_thread is not None and self._watch_thread.is_alive():
+                return
+            self._watch_thread = threading.Thread(
+                target=self._watch_recording, name="yoto-live-rec-watch", daemon=True
+            )
+            self._watch_thread.start()
+
+    def _watch_recording(self) -> None:
+        """Follow the camera while a recording of ours is believed running.
+
+        When the camera is no longer writing it (a Motif duration limit,
+        a full disk, the Motif web UI), clear the ownership fields and put
+        the monitor view back -- what Stop does, minus the Motif stop
+        call, so ``status()`` and the hub tell the truth.  A camera that
+        does not answer leaves everything as it is: not knowing is not
+        the same as ended, and the hub treats an unknown camera as
+        recording.  Exits once nothing of ours is believed running.
+        """
+        from yoto.live import motif as live_motif
+
+        while True:
+            time.sleep(RECORDING_WATCH_INTERVAL)
+            with self._lock:
+                api, serial = self._api, self._serial
+                ours = self._recording_filename if self._recording_started else None
+            if ours is None or api is None or serial is None:
+                return
+            try:
+                running = live_motif.active_recording_filename(api, serial)
+            except Exception:  # noqa: BLE001 -- unknown, keep the belief
+                continue
+            if running == ours:
+                continue
+            # Record and Stop hold this lock across their own camera
+            # calls; if one is in flight it decides, so ask again later.
+            if not self._control_lock.acquire(timeout=CONTROL_LOCK_TIMEOUT):
+                continue
+            try:
+                with self._lock:
+                    still = (
+                        self._recording_filename if self._recording_started else None
+                    )
+                    if still != ours:
+                        continue  # Record or Stop changed it meanwhile
+                    self._recording_filename = None
+                    self._recording_started = False
+                    self._recording_codec = None
+                    self._recording_since = None
+                    watching = (self._spec.source if self._spec else None) or (
+                        self._motif_source
+                    )
+                logger.info("Recording %s ended on the camera, not by yoto", ours)
+            finally:
+                self._control_lock.release()
+            if watching is not None:
+                threading.Thread(
+                    target=self._restore_view,
+                    args=(watching,),
+                    name="yoto-live-restore",
+                    daemon=True,
+                ).start()
+            return
 
     def _restore_view(self, source: str) -> None:
         """Wait out the stopped recording's session, then watch again.
