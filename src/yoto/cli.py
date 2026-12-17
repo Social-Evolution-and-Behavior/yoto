@@ -1880,6 +1880,7 @@ def _run_live(args: argparse.Namespace) -> None:
                         source=args.source,
                         save_tracking=args.save_tracking,
                         output_dir=args.output_dir,
+                        preview_when_idle=args.hub_child,
                     )
                 )
             except YotoError as exc:

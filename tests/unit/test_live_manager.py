@@ -2082,3 +2082,20 @@ def test_a_saving_session_writes_the_alert_csv_beside_the_pickle(monkeypatch, tm
     pkl_dir = {p.parent for p in tmp_path.rglob("*.pkl*")}
     assert csvs[0].parent in pkl_dir
     assert "fire" in csvs[0].read_text()
+
+
+def test_a_hub_camera_previews_until_a_recording_gives_it_a_place_to_save(
+    monkeypatch,
+):
+    # Connected from the hub with no recording and no --output-dir: the
+    # session must show the camera (monitor only) instead of dying with
+    # "Nowhere to write tracking data".  Record restarts it onto the file.
+    seen: list[str | None] = []
+    session_manager = _bounded_manager(monkeypatch, max_frames=1)
+    session_manager.on_output = seen.append
+    session_manager.start(
+        SessionSpec(source="0", save_tracking=True, preview_when_idle=True)
+    )
+    session_manager.stop()
+    assert seen == [None]
+    assert session_manager.status().last_error is None

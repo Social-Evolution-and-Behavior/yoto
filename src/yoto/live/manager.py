@@ -80,6 +80,10 @@ class SessionSpec(NamedTuple):
     #: started exactly once and with the codec the caller chose, while
     #: the watchdog still arms on the adopted filename.
     recording_filename: str | None = None
+    #: With nowhere to save (no recording, no output dir), show the
+    #: camera without saving instead of failing.  The hub's cameras start
+    #: this way; Record restarts them onto the recording, which saves.
+    preview_when_idle: bool = False
 
 
 class SessionStatus(NamedTuple):
@@ -284,10 +288,11 @@ def run_session(
         if recording_filename is None and spec.recording_filename is not None:
             recording_filename = spec.recording_filename
 
+        idle = recording_filename is None and spec.output_dir is None
         paths = resolve_output_dirs(
             recording_filename,
             spec.output_dir,
-            save_tracking=spec.save_tracking,
+            save_tracking=spec.save_tracking and not (spec.preview_when_idle and idle),
         )
 
         source = _cli._build_live_source_for(args, spec.source, api_key=api_key)
